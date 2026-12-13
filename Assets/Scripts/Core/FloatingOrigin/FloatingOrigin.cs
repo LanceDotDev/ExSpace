@@ -1,8 +1,12 @@
+// (a) Does: Tracks 64-bit DoubleVector3 orbital position, recenters the scene beyond 2,000m, and spawns reference cubes.
+// (b) Reads: Player ship Transform position, thresholdMeters, and greybox reference field settings.
+// (c) Modifies: Scene root GameObject positions, playerShip Rigidbody.position, OriginOffset, and ShiftCount.
+
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
-namespace OrbitalSim.Physics
+namespace OrbitalSim.Core.FloatingOrigin
 {
     /// <summary>
     /// Tracks true 64-bit orbital coordinates (DoubleVector3) and recenters the Unity scene

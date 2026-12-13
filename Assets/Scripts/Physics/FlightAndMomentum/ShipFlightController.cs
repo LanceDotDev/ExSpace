@@ -1,8 +1,13 @@
+// (a) Does: Drives 6-DOF Newtonian flight, propellant burn m(t), dynamic inertia, and Flight Assist toggling.
+// (b) Reads: Unity InputSystem flight actions, ShipConfigSO propulsion stats, and Rigidbody velocities.
+// (c) Modifies: Rigidbody linearVelocity/mass/inertia via forces/torques, RemainingPropellantKg, and GForceSolver.
+
 using UnityEngine;
 using UnityEngine.InputSystem;
 using OrbitalSim.Data;
+using OrbitalSim.Physics.GForces;
 
-namespace OrbitalSim.Physics
+namespace OrbitalSim.Physics.FlightAndMomentum
 {
     /// <summary>
     /// Unity 6 6-DOF Newtonian spacecraft controller using Rigidbody.linearVelocity,
@@ -19,14 +24,14 @@ namespace OrbitalSim.Physics
         private Rigidbody _rb;
         private GForceSolver _gForceSolver;
 
-        private InputAction _throttleAction;   // W / S
-        private InputAction _strafeXAction;    // A / D
-        private InputAction _strafeYAction;    // Space / LeftCtrl or C
-        private InputAction _rollAction;       // Q / E
-        private InputAction _pitchKeyAction;   // UpArrow / DownArrow
-        private InputAction _yawKeyAction;     // LeftArrow / RightArrow
-        private InputAction _boostAction;      // LeftShift
-        private InputAction _brakeAction;      // B
+        private InputAction _throttleAction;     // W / S
+        private InputAction _strafeXAction;      // A / D
+        private InputAction _strafeYAction;      // Space / LeftCtrl or C
+        private InputAction _rollAction;         // Q / E
+        private InputAction _pitchKeyAction;     // UpArrow / DownArrow
+        private InputAction _yawKeyAction;       // LeftArrow / RightArrow
+        private InputAction _boostAction;        // LeftShift
+        private InputAction _brakeAction;        // B
         private InputAction _toggleAssistAction; // Z
 
         public bool FlightAssistEnabled { get; private set; }

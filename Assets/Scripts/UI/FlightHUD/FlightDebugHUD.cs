@@ -1,9 +1,15 @@
+// (a) Does: Renders flight speed, propellant, Flight Assist, PilotSeat G-loads, and FloatingOrigin HUD telemetry.
+// (b) Reads: ShipFlightController, GForceSolver, and FloatingOrigin simulation state in LateUpdate.
+// (c) Modifies: Assigned TextMeshPro TMP_Text component text without influencing physics simulation.
+
 using System.Text;
 using TMPro;
 using UnityEngine;
-using OrbitalSim.Physics;
+using OrbitalSim.Core.FloatingOrigin;
+using OrbitalSim.Physics.FlightAndMomentum;
+using OrbitalSim.Physics.GForces;
 
-namespace OrbitalSim.UI
+namespace OrbitalSim.UI.FlightHUD
 {
     /// <summary>
     /// Presentation-layer HUD reading simulation state in LateUpdate without driving physics.

@@ -1,0 +1,8 @@
+Concept / Mechanic,Source Inspiration,Unity 6 System It Hooks Into,Best Milestone to Add
+Reaction Wheel Saturation,Orbiter / Real Spacecraft,ShipFlightController & FlightAssistSystem,Level 2 (Drydock / Flight)
+Weapon Recoil Impulse,The Expanse / Naev,Rigidbody.AddForceAtPosition on fire,Level 3 (Weapons)
+Over-Penetration vs. Frag Ammo,Three-Body / War Thunder,ArmorPenetrationSolver thickness check,Level 3 (Ballistics)
+"""The Juice"" & Zero-G Trauma",The Expanse,GForceSolver & ShipDamageGraph crew nodes,Level 3 (Crew & G-Effects)
+Air-Gapped Fire Control & HUD Drift,BSG / Orbiter,TurretController & ShipDamageGraph sensor node,Level 3–4 (Combat / EW)
+Kessler Debris Clouds,Seveneves,SweptBallisticsManager persistent hazard volume,Level 4 (3D Arenas)
+Hull-Conducted Vacuum Audio,The Expanse / Das Boot,Audio mixer low-pass filter tied to hull contacts,Level 5 (Audio Polish)

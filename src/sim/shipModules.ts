@@ -8,6 +8,12 @@ export interface ModuleMassElement {
   localOffset: Vec3;
   halfExtents: Vec3; // meters (used for box inertia approximation)
   combatValue: number;
+  // Future-proofing placeholders for Levels 2–6 (thermodynamics, sensors, ammo racking, drydock)
+  heatGeneration?: number;
+  thermalCapacity?: number;
+  radarSignature?: number;
+  isExplosiveAmmo?: boolean;
+  requiresExteriorMount?: boolean;
 }
 
 export interface ShipHullData {
@@ -132,6 +138,11 @@ export const DEFAULT_CORVETTE_CONFIG: CorvetteConfig = {
       localOffset: { x: 0, y: 0, z: 0 },
       halfExtents: { x: 2.1, y: 1.7, z: 8.25 },
       combatValue: 1200,
+      heatGeneration: 0,
+      thermalCapacity: 3200,
+      radarSignature: 1.0,
+      isExplosiveAmmo: false,
+      requiresExteriorMount: false,
     },
     {
       id: 'seat_cic_nose',
@@ -141,6 +152,11 @@ export const DEFAULT_CORVETTE_CONFIG: CorvetteConfig = {
       localOffset: { x: 0, y: 0.35, z: -6.8 },
       halfExtents: { x: 0.7, y: 0.8, z: 0.9 },
       combatValue: 350,
+      heatGeneration: 8,
+      thermalCapacity: 150,
+      radarSignature: 0.05,
+      isExplosiveAmmo: false,
+      requiresExteriorMount: false,
     },
     {
       id: 'pdc_dorsal',
@@ -150,6 +166,11 @@ export const DEFAULT_CORVETTE_CONFIG: CorvetteConfig = {
       localOffset: { x: 0, y: 1.75, z: -2.4 },
       halfExtents: { x: 0.75, y: 0.55, z: 0.95 },
       combatValue: 620,
+      heatGeneration: 95,
+      thermalCapacity: 420,
+      radarSignature: 0.25,
+      isExplosiveAmmo: true,
+      requiresExteriorMount: true,
     },
     {
       id: 'reactor_core',
@@ -159,6 +180,11 @@ export const DEFAULT_CORVETTE_CONFIG: CorvetteConfig = {
       localOffset: { x: 0, y: -0.1, z: 0.4 },
       halfExtents: { x: 1.25, y: 1.1, z: 1.45 },
       combatValue: 950,
+      heatGeneration: 320,
+      thermalCapacity: 1400,
+      radarSignature: 0.45,
+      isExplosiveAmmo: false,
+      requiresExteriorMount: false,
     },
     {
       id: 'tank_deuterium_aft',
@@ -168,6 +194,11 @@ export const DEFAULT_CORVETTE_CONFIG: CorvetteConfig = {
       localOffset: { x: 0, y: 0, z: 2.8 },
       halfExtents: { x: 1.4, y: 1.1, z: 2.2 },
       combatValue: 280,
+      heatGeneration: 5,
+      thermalCapacity: 800,
+      radarSignature: 0.15,
+      isExplosiveAmmo: true,
+      requiresExteriorMount: false,
     },
     {
       id: 'rcs_manifolds',
@@ -177,6 +208,11 @@ export const DEFAULT_CORVETTE_CONFIG: CorvetteConfig = {
       localOffset: { x: 0, y: 0, z: -1.1 },
       halfExtents: { x: 2.0, y: 1.2, z: 4.5 },
       combatValue: 410,
+      heatGeneration: 45,
+      thermalCapacity: 300,
+      radarSignature: 0.2,
+      isExplosiveAmmo: false,
+      requiresExteriorMount: true,
     },
     {
       id: 'drive_epstein_mk1',
@@ -186,6 +222,11 @@ export const DEFAULT_CORVETTE_CONFIG: CorvetteConfig = {
       localOffset: { x: 0, y: 0, z: 7.4 },
       halfExtents: { x: 1.2, y: 1.2, z: 1.5 },
       combatValue: 880,
+      heatGeneration: 540,
+      thermalCapacity: 1800,
+      radarSignature: 1.4,
+      isExplosiveAmmo: false,
+      requiresExteriorMount: true,
     },
   ],
 };

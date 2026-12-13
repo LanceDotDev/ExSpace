@@ -1,7 +1,11 @@
+// (a) Does: Computes explicit Flight Assist RCS counter-thrust and counter-torque in ship-local space.
+// (b) Reads: ShipConfigSO thrust/gain limits, ship-local velocity, angular velocity, inertia, and player inputs.
+// (c) Modifies: None (stateless pure math helper returning local force and torque vectors to ShipFlightController).
+
 using UnityEngine;
 using OrbitalSim.Data;
 
-namespace OrbitalSim.Physics
+namespace OrbitalSim.Physics.FlightAndMomentum
 {
     /// <summary>
     /// Stateless helper computing explicit RCS counter-thrust and counter-torque in ship-local space.

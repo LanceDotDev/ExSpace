@@ -1,6 +1,10 @@
+// (a) Does: Computes exact local linear, tangential, and centripetal G-force vectors at the PilotSeat transform.
+// (b) Reads: Net local thrust force, total ship mass m(t), angular velocity/acceleration, CoM, and seat transform.
+// (c) Modifies: Exposed G-force readout properties (LinearGs, RotationalGs, TotalFeltGs, PeakFeltGs).
+
 using UnityEngine;
 
-namespace OrbitalSim.Physics
+namespace OrbitalSim.Physics.GForces
 {
     /// <summary>
     /// Computes exact local acceleration and felt G-force vector at the PilotSeat transform:

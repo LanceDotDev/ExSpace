@@ -1,7 +1,11 @@
-using System.Collections.Generic;
-using UnityEngine;
+// (a) Does: Pools hypervelocity rounds and steps swept Physics.Raycast hit segments each FixedUpdate.
+// (b) Reads: SpawnRound calls from TurretController, hitMask layers, and collider hits on TargetDrone objects.
+// (c) Modifies: Pooled tracer transforms/visibility and TargetDrone HP via ApplyDamage on swept impact.
 
-namespace OrbitalSim.Combat
+using UnityEngine;
+using OrbitalSim.GameAI.EnemyAI;
+
+namespace OrbitalSim.Physics.WeaponsPhysics
 {
     /// <summary>
     /// Manages hypervelocity PDC/railgun projectiles using swept Physics.Raycast segments

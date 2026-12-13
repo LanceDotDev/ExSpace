@@ -1,8 +1,14 @@
+// (a) Does: Slew-tracks the nearest TargetDrone with ballistic lead & high-G penalty and fires swept rounds.
+// (b) Reads: InputSystem FireTurret (LMB/F), ship linearVelocity, GForceSolver TotalFeltGs, and TargetDrones.
+// (c) Modifies: Turret yawBase/pitchCradle local rotations and spawns projectiles in SweptBallisticsManager.
+
 using UnityEngine;
 using UnityEngine.InputSystem;
-using OrbitalSim.Physics;
+using OrbitalSim.GameAI.EnemyAI;
+using OrbitalSim.Physics.GForces;
+using OrbitalSim.Physics.WeaponsPhysics;
 
-namespace OrbitalSim.Combat
+namespace OrbitalSim.GameAI.WeaponsTracking
 {
     /// <summary>
     /// Dorsal PDC gun turret that tracks/leads active TargetDrones (with high-G slew penalty)

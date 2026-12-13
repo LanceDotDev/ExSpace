@@ -1,7 +1,11 @@
+// (a) Does: Represents a 64-bit double-precision 3D vector for multi-kilometer orbital coordinates.
+// (b) Reads: Double precision x, y, z components and Unity Vector3 conversion inputs.
+// (c) Modifies: None (immutable-style value struct used by FloatingOrigin and HUD telemetry).
+
 using System;
 using UnityEngine;
 
-namespace OrbitalSim.Physics
+namespace OrbitalSim.Core.FloatingOrigin
 {
     /// <summary>
     /// 64-bit double-precision 3D vector for orbital coordinates beyond single-precision float limits.

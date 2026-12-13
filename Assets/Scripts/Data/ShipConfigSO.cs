@@ -1,3 +1,7 @@
+// (a) Does: Defines tunable spacecraft mass, propulsion, inertia, Flight Assist, and future Level 2-6 metadata.
+// (b) Reads: Serialized Unity Inspector values stored on ShipConfigSO ScriptableObject assets.
+// (c) Modifies: None directly; provides read-only configuration data to flight and assist systems.
+
 using UnityEngine;
 
 namespace OrbitalSim.Data
@@ -64,5 +68,24 @@ namespace OrbitalSim.Data
         [Tooltip("Proportional gain when holding Kill Velocity Brake (B).")]
         [Min(0.1f)]
         public float brakeGain = 3.0f;
+
+        [Header("Future Systems Placeholders (Levels 2-6)")]
+        [Tooltip("Baseline thermal output generated during nominal operation (kW).")]
+        [Min(0f)]
+        public float heatGeneration = 120f;
+
+        [Tooltip("Internal heat sink capacity before thermal throttling (kJ).")]
+        [Min(0f)]
+        public float thermalCapacity = 4500f;
+
+        [Tooltip("Baseline passive radar cross-section / signature factor.")]
+        [Min(0f)]
+        public float radarSignature = 1f;
+
+        [Tooltip("Marks volatile ordnance or pressurized propellant modules for internal ammo-racking.")]
+        public bool isExplosiveAmmo = false;
+
+        [Tooltip("Requires unobstructed exterior hull mounting (turrets, radiators, main drive bell).")]
+        public bool requiresExteriorMount = false;
     }
 }

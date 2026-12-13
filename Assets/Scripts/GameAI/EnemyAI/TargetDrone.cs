@@ -1,6 +1,10 @@
+// (a) Does: Drives greybox patrolling/static target drones and handles HP depletion on projectile hits.
+// (b) Reads: Serialized patrol radius/speed settings and incoming ApplyDamage amounts from ballistics.
+// (c) Modifies: Drone Transform position, CurrentVelocity readout, IsDestroyed state, and active state.
+
 using UnityEngine;
 
-namespace OrbitalSim.Combat
+namespace OrbitalSim.GameAI.EnemyAI
 {
     /// <summary>
     /// Greybox armored target drone / hulk for Level 1 & Level 3 ballistics range testing.
