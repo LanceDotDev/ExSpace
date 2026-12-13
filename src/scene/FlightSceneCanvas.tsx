@@ -15,7 +15,14 @@ import { lengthVec3 } from '../sim/mathTypes';
 import { createProceduralTextures } from './proceduralTextures';
 import { createCorvetteRig } from './corvetteMesh';
 import { createSpaceEnvironment } from './spaceEnvironment';
+import { createCombatVisuals } from './combatVisuals';
 import { FlightAudioEngine } from './flightAudio';
+import {
+  TURRET_MUZZLE_SPEED_MPS,
+  getNearestActiveTarget,
+  solveBallisticLeadPoint,
+} from '../sim/combatSystem';
+import { rotateVec3ByQuat } from '../sim/mathTypes';
 
 export type GameScreenState = 'title' | 'playing' | 'paused' | 'gameover';
 export type CameraMode = 'chase' | 'cockpit' | 'inspect';
@@ -44,6 +51,13 @@ export interface HudTelemetrySnapshot {
   totalGates: number;
   activeGateLabel: string;
   activeGateDistM: number;
+  targetsRemaining: number;
+  totalTargets: number;
+  shotsFired: number;
+  hitsScored: number;
+  lastHitLabel: string;
+  lastHitActive: boolean;
+  fireActive: boolean;
   elapsedSeconds: number;
   courseClearTimeSec: number | null;
 }
@@ -56,6 +70,7 @@ export interface FlightActionsHandle {
   toggleMute: () => void;
   setBrakeHeld: (held: boolean) => void;
   setOverburnHeld: (held: boolean) => void;
+  setFireHeld: (held: boolean) => void;
 }
 
 interface FlightSceneCanvasProps {
@@ -103,6 +118,9 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
   const gateMarkerRef = useRef<HTMLDivElement | null>(null);
   const gateDistSpanRef = useRef<HTMLSpanElement | null>(null);
   const progradeMarkerRef = useRef<HTMLDivElement | null>(null);
+  const targetMarkerRef = useRef<HTMLDivElement | null>(null);
+  const targetInfoSpanRef = useRef<HTMLSpanElement | null>(null);
+  const leadPipRef = useRef<HTMLDivElement | null>(null);
   const vignetteRef = useRef<HTMLDivElement | null>(null);
 
   const gameStateRef = useRef<GameScreenState>(gameState);
@@ -173,6 +191,7 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
     scene.add(corvette.root);
 
     const spaceEnv = createSpaceEnvironment(scene);
+    const combatVisuals = createCombatVisuals(scene);
     const audio = new FlightAudioEngine();
 
     if (!isSoftwareGl) {
@@ -189,6 +208,8 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
     let lastDragY = 0;
     let uiBrakeHeld = false;
     let uiOverburnHeld = false;
+    let uiFireHeld = false;
+    let mouseFireDown = false;
     let completedEmitted = false;
     let lastClearedCount = 0;
 
@@ -214,6 +235,7 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       const truePos = getTrueOrbitalPosition(sim.floatingOrigin);
       const activeGate = getActiveGate(sim);
       const clearedCount = sim.gates.filter((g) => g.cleared).length;
+      const targetsAlive = sim.targets.filter((t) => !t.destroyed).length;
       return {
         speedMps: lengthVec3(sim.velocityWorld),
         propellantKg: sim.propellantKg,
@@ -243,6 +265,13 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         totalGates: sim.gates.length,
         activeGateLabel: activeGate ? activeGate.label : 'All Gates Cleared',
         activeGateDistM: activeGate ? getGateDistanceMeters(sim, activeGate) : 0,
+        targetsRemaining: targetsAlive,
+        totalTargets: sim.targets.length,
+        shotsFired: sim.turret.shotsFired,
+        hitsScored: sim.turret.hitsScored,
+        lastHitLabel: sim.turret.lastHitLabel,
+        lastHitActive: sim.turret.lastHitTimerSec > 0,
+        fireActive: uiFireHeld || mouseFireDown || keysDown.has('KeyF'),
         elapsedSeconds: sim.elapsedSeconds,
         courseClearTimeSec: sim.courseClearTimeSec,
       };
@@ -257,6 +286,8 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       lastClearedCount = 0;
       uiBrakeHeld = false;
       uiOverburnHeld = false;
+      uiFireHeld = false;
+      mouseFireDown = false;
       keysDown.clear();
       pointerOffset.x = 0;
       pointerOffset.y = 0;
@@ -298,6 +329,9 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       setOverburnHeld: (held: boolean) => {
         uiOverburnHeld = held;
       },
+      setFireHeld: (held: boolean) => {
+        uiFireHeld = held;
+      },
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -331,6 +365,8 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       keysDown.clear();
       uiBrakeHeld = false;
       uiOverburnHeld = false;
+      uiFireHeld = false;
+      mouseFireDown = false;
       isDraggingInspect = false;
       pointerOffset.active = false;
       pointerOffset.x = 0;
@@ -368,7 +404,16 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
 
     const onPointerDown = (e: PointerEvent) => {
       audio.unlock();
-      if (gameStateRef.current === 'playing' && cameraMode === 'inspect') {
+      if (gameStateRef.current !== 'playing') return;
+      if (e.button === 0) {
+        if (cameraMode === 'inspect') {
+          isDraggingInspect = true;
+          lastDragX = e.clientX;
+          lastDragY = e.clientY;
+        } else {
+          mouseFireDown = true;
+        }
+      } else if (e.button === 2 && cameraMode === 'inspect') {
         isDraggingInspect = true;
         lastDragX = e.clientX;
         lastDragY = e.clientY;
@@ -377,6 +422,7 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
 
     const onPointerUp = () => {
       isDraggingInspect = false;
+      mouseFireDown = false;
     };
 
     const onPointerLeave = () => {
@@ -459,6 +505,7 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         yaw: THREE.MathUtils.clamp(keyYaw + mouseYaw, -1, 1),
         roll,
         brake: uiBrakeHeld || keysDown.has('KeyB'),
+        fireTurret: uiFireHeld || mouseFireDown || keysDown.has('KeyF'),
       };
     };
 
@@ -490,6 +537,12 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         accumulator += dt;
         while (accumulator >= FIXED_DT) {
           stepFlightSimulation(sim, input, FIXED_DT);
+          if (sim.lastCombatEvent.fired) {
+            audio.playTurretShot();
+          }
+          if (sim.lastCombatEvent.hitPositionWorld) {
+            audio.playTargetHit(sim.lastCombatEvent.targetDestroyed);
+          }
           accumulator -= FIXED_DT;
         }
 
@@ -607,6 +660,14 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       sunKey.target.updateMatrixWorld();
 
       spaceEnv.update(sim, camera.position, elapsedTotal);
+      combatVisuals.update(
+        sim.targets,
+        sim.projectiles,
+        sim.floatingOrigin.originOffset,
+        sim.lastCombatEvent,
+        elapsedTotal,
+        dt
+      );
       renderer.render(scene, camera);
 
       // Update DOM-projected HUD markers directly (zero React re-render overhead)
@@ -648,6 +709,60 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
           progradeMarkerRef.current.style.opacity = '0';
         }
 
+        // Target Lock Box + Ballistic Lead Pip projection
+        const trueShipPos = getTrueOrbitalPosition(sim.floatingOrigin);
+        const lockTarget = getNearestActiveTarget(trueShipPos, sim.orientation, sim.targets);
+        if (targetMarkerRef.current && leadPipRef.current && lockTarget) {
+          const tx = lockTarget.worldPosition.x - sim.floatingOrigin.originOffset.x;
+          const ty = lockTarget.worldPosition.y - sim.floatingOrigin.originOffset.y;
+          const tz = lockTarget.worldPosition.z - sim.floatingOrigin.originOffset.z;
+          const tPt = projectToScreen(tx, ty, tz);
+          if (tPt && tPt.x >= 24 && tPt.x <= viewWidth - 24 && tPt.y >= 24 && tPt.y <= viewHeight - 24) {
+            targetMarkerRef.current.style.opacity = '1';
+            targetMarkerRef.current.style.transform = `translate3d(${tPt.x.toFixed(1)}px, ${tPt.y.toFixed(1)}px, 0)`;
+            if (targetInfoSpanRef.current) {
+              const dist = Math.round(
+                Math.hypot(
+                  lockTarget.worldPosition.x - trueShipPos.x,
+                  lockTarget.worldPosition.y - trueShipPos.y,
+                  lockTarget.worldPosition.z - trueShipPos.z
+                )
+              );
+              targetInfoSpanRef.current.textContent = `${lockTarget.name.split('·')[0].trim()} · ${dist}m · ${lockTarget.hp}HP`;
+            }
+
+            const turretWorld = {
+              x: trueShipPos.x + rotateVec3ByQuat(sim.turret.localOffset, sim.orientation).x,
+              y: trueShipPos.y + rotateVec3ByQuat(sim.turret.localOffset, sim.orientation).y,
+              z: trueShipPos.z + rotateVec3ByQuat(sim.turret.localOffset, sim.orientation).z,
+            };
+            const leadWorld = solveBallisticLeadPoint(
+              turretWorld,
+              sim.velocityWorld,
+              lockTarget.worldPosition,
+              lockTarget.velocityWorld,
+              TURRET_MUZZLE_SPEED_MPS
+            );
+            const lPt = projectToScreen(
+              leadWorld.x - sim.floatingOrigin.originOffset.x,
+              leadWorld.y - sim.floatingOrigin.originOffset.y,
+              leadWorld.z - sim.floatingOrigin.originOffset.z
+            );
+            if (lPt && lPt.x >= 20 && lPt.x <= viewWidth - 20 && lPt.y >= 20 && lPt.y <= viewHeight - 20) {
+              leadPipRef.current.style.opacity = '0.95';
+              leadPipRef.current.style.transform = `translate3d(${lPt.x.toFixed(1)}px, ${lPt.y.toFixed(1)}px, 0)`;
+            } else {
+              leadPipRef.current.style.opacity = '0';
+            }
+          } else {
+            targetMarkerRef.current.style.opacity = '0';
+            leadPipRef.current.style.opacity = '0';
+          }
+        } else {
+          if (targetMarkerRef.current) targetMarkerRef.current.style.opacity = '0';
+          if (leadPipRef.current) leadPipRef.current.style.opacity = '0';
+        }
+
         // G-Strain tunnel vision vignette
         if (vignetteRef.current) {
           const strainAlpha = Math.min(0.82, sim.pilotG.gStrain * 0.85);
@@ -656,6 +771,8 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       } else {
         if (gateMarkerRef.current) gateMarkerRef.current.style.opacity = '0';
         if (progradeMarkerRef.current) progradeMarkerRef.current.style.opacity = '0';
+        if (targetMarkerRef.current) targetMarkerRef.current.style.opacity = '0';
+        if (leadPipRef.current) leadPipRef.current.style.opacity = '0';
         if (vignetteRef.current) vignetteRef.current.style.opacity = '0';
       }
 
@@ -696,6 +813,7 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       audio.dispose();
       corvette.dispose();
       spaceEnv.dispose();
+      combatVisuals.dispose();
       textures.dispose();
       envTex.dispose();
       renderer.dispose();
@@ -764,6 +882,39 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         >
           0 m
         </span>
+      </div>
+
+      {/* Projected Target Lock Box */}
+      <div
+        ref={targetMarkerRef}
+        aria-hidden="true"
+        className={`pointer-events-none fixed left-0 top-0 -ml-5 -mt-5 opacity-0 flex flex-col items-center ${
+          gameState !== 'playing' ? 'hidden' : ''
+        }`}
+      >
+        <svg width="40" height="40" viewBox="0 0 40 40" className="text-red-400">
+          <path d="M4 12V4H12M28 4H36V12M36 28V36H28M12 36H4V28" fill="none" stroke="currentColor" strokeWidth="1.6" />
+        </svg>
+        <span
+          ref={targetInfoSpanRef}
+          className="mt-0.5 text-[10px] font-mono-tabular text-red-300 hud-text-stroke whitespace-nowrap"
+        >
+          Target
+        </span>
+      </div>
+
+      {/* Projected Ballistic Lead Pip */}
+      <div
+        ref={leadPipRef}
+        aria-hidden="true"
+        className={`pointer-events-none fixed left-0 top-0 -ml-2.5 -mt-2.5 opacity-0 ${
+          gameState !== 'playing' ? 'hidden' : ''
+        }`}
+      >
+        <svg width="20" height="20" viewBox="0 0 20 20" className="text-red-300">
+          <circle cx="10" cy="10" r="6" fill="none" stroke="currentColor" strokeWidth="1.4" strokeDasharray="3 2" />
+          <circle cx="10" cy="10" r="1.5" fill="currentColor" />
+        </svg>
       </div>
     </div>
   );

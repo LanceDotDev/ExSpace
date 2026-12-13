@@ -147,6 +147,47 @@ export class FlightAudioEngine {
     }
   }
 
+  public playTurretShot(): void {
+    if (this.muted || !this.ctx) return;
+    try {
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'square';
+      const pitchJitter = 0.94 + Math.random() * 0.12;
+      osc.frequency.setValueAtTime(195 * pitchJitter, now);
+      osc.frequency.exponentialRampToValueAtTime(58, now + 0.075);
+      gain.gain.setValueAtTime(0.075, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.085);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.09);
+    } catch {
+      // Ignore audio errors
+    }
+  }
+
+  public playTargetHit(destroyed: boolean): void {
+    if (this.muted || !this.ctx) return;
+    try {
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = destroyed ? 'sawtooth' : 'triangle';
+      osc.frequency.setValueAtTime(destroyed ? 140 : 920, now);
+      osc.frequency.exponentialRampToValueAtTime(destroyed ? 36 : 420, now + (destroyed ? 0.28 : 0.06));
+      gain.gain.setValueAtTime(destroyed ? 0.13 : 0.06, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + (destroyed ? 0.3 : 0.07));
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + (destroyed ? 0.31 : 0.08));
+    } catch {
+      // Ignore audio errors
+    }
+  }
+
   public dispose(): void {
     this.silenceContinuous();
     if (this.ctx) {

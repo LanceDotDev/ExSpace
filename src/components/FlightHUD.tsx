@@ -105,13 +105,13 @@ export const FlightHUD: React.FC<FlightHUDProps> = ({
           </div>
         </div>
 
-        {/* TOP-CENTER OBJECTIVE: Active Gate Counter */}
+        {/* TOP-CENTER OBJECTIVE: Active Gate & Targets Counter */}
         <div
           className="hidden sm:flex flex-col items-center rounded-md border border-slate-700/60 px-4 py-2 text-center"
           style={{ backgroundColor: 'rgba(8, 13, 24, 0.72)' }}
         >
           <div className="text-[10px] uppercase tracking-wider text-amber-400">
-            {telemetry.activeGateLabel}
+            {telemetry.lastHitActive ? telemetry.lastHitLabel : telemetry.activeGateLabel}
           </div>
           <div className="mt-0.5 flex items-center gap-3 text-xs text-slate-200 font-mono-tabular">
             <span>
@@ -121,6 +121,12 @@ export const FlightHUD: React.FC<FlightHUDProps> = ({
               ·
             </span>
             <span>{Math.round(telemetry.activeGateDistM)} m</span>
+            <span aria-hidden="true" className="text-slate-600">
+              ·
+            </span>
+            <span className="text-red-300">
+              Targets {telemetry.targetsRemaining}/{telemetry.totalTargets}
+            </span>
           </div>
         </div>
 
@@ -261,11 +267,29 @@ export const FlightHUD: React.FC<FlightHUDProps> = ({
           </div>
         </div>
 
-        {/* BOTTOM-CENTER / RIGHT: Flight Assist, Overburn & Brake Controls */}
+        {/* BOTTOM-CENTER / RIGHT: Turret Fire, Flight Assist, Overburn & Brake Controls */}
         <div
           className="pointer-events-auto flex flex-wrap items-center gap-2 rounded-md border border-slate-700/70 px-3 py-2"
           style={{ backgroundColor: 'rgba(8, 13, 24, 0.8)' }}
         >
+          <button
+            type="button"
+            tabIndex={-1}
+            onPointerDown={(e) => {
+              e.currentTarget.blur();
+              actionsRef.current?.setFireHeld(true);
+            }}
+            onPointerUp={() => actionsRef.current?.setFireHeld(false)}
+            onPointerLeave={() => actionsRef.current?.setFireHeld(false)}
+            className={`px-3 py-1.5 rounded text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap ${
+              telemetry.fireActive
+                ? 'bg-red-500 text-white border-red-400'
+                : 'bg-slate-900/90 text-red-300 border-red-500/50 hover:border-red-400'
+            }`}
+          >
+            Fire Turret [LMB / F]
+          </button>
+
           <button
             type="button"
             tabIndex={-1}

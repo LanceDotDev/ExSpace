@@ -101,7 +101,8 @@ namespace OrbitalSim.Physics
 
         public void ResetSimulationState()
         {
-            FlightAssistEnabled = true;
+            // Pure Newtonian momentum by default: never slow down unless player brakes or toggles Assist ON
+            FlightAssistEnabled = false;
 
             if (shipConfig != null)
             {

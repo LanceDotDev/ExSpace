@@ -87,9 +87,9 @@ test('FloatingOrigin triggers only past 2,000m and preserves 64-bit true world c
   assert.deepEqual(getTrueOrbitalPosition(origin), { x: 0, y: 0, z: -2050 });
 });
 
-test('Flight Assist OFF preserves pure Newtonian drift with zero hidden damping', () => {
+test('Default flight state preserves pure Newtonian momentum with zero slowdown after thrust', () => {
   const state = createInitialFlightState();
-  state.flightAssist = false;
+  assert.equal(state.flightAssist, false);
 
   // Burn forward for 1s
   for (let i = 0; i < 60; i++) {
@@ -103,9 +103,9 @@ test('Flight Assist OFF preserves pure Newtonian drift with zero hidden damping'
   assert.ok(speedAfterBurn > 20);
   assert.ok(state.propellantKg < DEFAULT_CORVETTE_CONFIG.propellantTank.maxPropellantKg);
 
-  // Coast for 2s with no input: velocity must remain constant in Flight Assist OFF
+  // Coast for 3s with no input: momentum must never stop or slow down
   const propBeforeCoast = state.propellantKg;
-  for (let i = 0; i < 120; i++) {
+  for (let i = 0; i < 180; i++) {
     stepFlightSimulation(state, IDLE_INPUT, 1 / 60);
   }
   const speedAfterCoast = Math.hypot(
@@ -132,3 +132,23 @@ test('Flight Assist ON damps drift velocity toward zero when controls are releas
   );
   assert.ok(residualSpeed < 0.25);
 });
+
+test('Dorsal gun turret fires swept projectiles and destroys target drones without tunneling', () => {
+  const state = createInitialFlightState();
+  // Place target directly ahead of the ship on -Z
+  const target = state.targets[0];
+  target.basePosition = { x: 0, y: 1.75, z: -120 };
+  target.worldPosition = { x: 0, y: 1.75, z: -120 };
+  target.orbitRadiusM = 0;
+  target.hp = 70;
+
+  // Step simulation while firing turret until projectile covers 120m
+  for (let i = 0; i < 40; i++) {
+    stepFlightSimulation(state, { ...IDLE_INPUT, fireTurret: true }, 1 / 60);
+  }
+
+  assert.ok(state.turret.shotsFired >= 2);
+  assert.ok(state.turret.hitsScored >= 2);
+  assert.equal(target.destroyed, true);
+});
+

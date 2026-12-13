@@ -76,7 +76,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({ onStart, onOpenSpec })
       {/* Single Flat Borderless Control Hint Line */}
       <div className="text-xs text-slate-400 tracking-wide">
         W/S Thrust · A/D Strafe · Space/C Vertical · Q/E Roll · Arrows/Mouse Pitch &amp; Yaw ·
-        Shift Overburn · Z Flight Assist · X X-Ray Hull · Esc Pause
+        LMB/F Fire Turret · Shift Overburn · Z Flight Assist · X X-Ray Hull · Esc Pause
       </div>
     </div>
   );

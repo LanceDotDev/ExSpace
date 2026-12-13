@@ -210,21 +210,45 @@ export function createCorvetteRig(textures: ProceduralTextureSet): CorvetteVisua
   registerOuterPart(stbdWing, trimAccentMat, false);
   root.add(stbdWing);
 
-  // --- 4. DORSAL 40mm PDC TURRET ---
-  const turretGroup = new THREE.Group();
-  turretGroup.position.set(0, 1.62, -2.4);
+  // --- 4. DORSAL 40mm PDC TURRET (Articulated Yaw + Pitch + Muzzle Flash) ---
+  const turretYawGroup = new THREE.Group();
+  turretYawGroup.position.set(0, 1.62, -2.4);
+  const turretPitchGroup = new THREE.Group();
+  turretPitchGroup.position.set(0, 0.22, 0);
+
   const turretBaseGeo = new THREE.CylinderGeometry(0.55, 0.72, 0.42, 8);
-  const barrelGeo = new THREE.CylinderGeometry(0.06, 0.07, 1.35, 8);
+  const turretHousingGeo = new THREE.BoxGeometry(0.78, 0.36, 0.82);
+  const barrelGeo = new THREE.CylinderGeometry(0.06, 0.075, 1.65, 8);
   barrelGeo.rotateX(Math.PI / 2);
-  disposables.push(turretBaseGeo, barrelGeo);
+  const muzzleFlashGeo = new THREE.ConeGeometry(0.22, 0.95, 8);
+  muzzleFlashGeo.rotateX(-Math.PI / 2);
+  const muzzleFlashMat = new THREE.MeshBasicMaterial({
+    color: 0xfef08a,
+    transparent: true,
+    opacity: 0.92,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  disposables.push(turretBaseGeo, turretHousingGeo, barrelGeo, muzzleFlashGeo, muzzleFlashMat);
 
   const turretBase = new THREE.Mesh(turretBaseGeo, darkFrameMat);
+  const turretHousing = new THREE.Mesh(turretHousingGeo, armorMat);
   const barrelLeft = new THREE.Mesh(barrelGeo, nozzleMat);
-  barrelLeft.position.set(-0.18, 0.08, -0.68);
+  barrelLeft.position.set(-0.2, 0.04, -0.82);
   const barrelRight = new THREE.Mesh(barrelGeo, nozzleMat);
-  barrelRight.position.set(0.18, 0.08, -0.68);
-  turretGroup.add(turretBase, barrelLeft, barrelRight);
-  root.add(turretGroup);
+  barrelRight.position.set(0.2, 0.04, -0.82);
+
+  const muzzleFlashGroup = new THREE.Group();
+  const flashLeft = new THREE.Mesh(muzzleFlashGeo, muzzleFlashMat);
+  flashLeft.position.set(-0.2, 0.04, -1.95);
+  const flashRight = new THREE.Mesh(muzzleFlashGeo, muzzleFlashMat);
+  flashRight.position.set(0.2, 0.04, -1.95);
+  muzzleFlashGroup.add(flashLeft, flashRight);
+  muzzleFlashGroup.visible = false;
+
+  turretPitchGroup.add(turretHousing, barrelLeft, barrelRight, muzzleFlashGroup);
+  turretYawGroup.add(turretBase, turretPitchGroup);
+  root.add(turretYawGroup);
 
   // --- 5. MAIN DRIVE MAGNETIC BELL (LatheGeometry) ---
   const bellPoints = [
@@ -504,8 +528,16 @@ export function createCorvetteRig(textures: ProceduralTextureSet): CorvetteVisua
     applyJetGroup(rcsJets.up, tv.rcsUp + angBoost * 0.4, flicker);
     applyJetGroup(rcsJets.down, tv.rcsDown + angBoost * 0.4, flicker);
 
-    // Subtle PDC turret tracking toward active gate
-    turretGroup.rotation.y = Math.sin(elapsedSec * 0.35) * 0.28;
+    // Articulated Dorsal 40mm PDC Turret tracking + muzzle flash
+    turretYawGroup.rotation.y = state.turret.yawRad;
+    turretPitchGroup.rotation.x = state.turret.pitchRad;
+    if (state.turret.muzzleFlashTimerSec > 0) {
+      muzzleFlashGroup.visible = true;
+      const flashScale = 0.85 + 0.35 * Math.sin(elapsedSec * 90);
+      muzzleFlashGroup.scale.set(1, 1, flashScale);
+    } else {
+      muzzleFlashGroup.visible = false;
+    }
 
     // Internal X-Ray Module updates
     if (isXray) {

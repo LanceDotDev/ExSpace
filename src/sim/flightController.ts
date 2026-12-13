@@ -31,6 +31,16 @@ import {
   solveLocalGForce,
   updatePilotGStrain,
 } from './gForceSolver';
+import {
+  CombatStepEvent,
+  ProjectileBolt,
+  TargetDrone,
+  TurretState,
+  createInitialProjectilePool,
+  createInitialTargets,
+  createInitialTurretState,
+  stepCombatSimulation,
+} from './combatSystem';
 
 export interface FlightControlInput {
   /** -1 (aft retro) to +1 (main forward) */
@@ -49,6 +59,8 @@ export interface FlightControlInput {
   roll: number;
   /** Active velocity-nulling brake (B) */
   brake: boolean;
+  /** Fire dorsal gun turret (LMB / F) */
+  fireTurret?: boolean;
 }
 
 export interface OrbitalGate {
@@ -84,6 +96,10 @@ export interface FlightSimulationState {
   pilotG: LocalGForceReadout;
   thrusterVisuals: ActiveThrusterVisuals;
   gates: OrbitalGate[];
+  targets: TargetDrone[];
+  turret: TurretState;
+  projectiles: ProjectileBolt[];
+  lastCombatEvent: CombatStepEvent;
   elapsedSeconds: number;
   courseComplete: boolean;
   courseClearTimeSec: number | null;
@@ -112,7 +128,8 @@ export function createInitialFlightState(
     orientation: { ...IDENTITY_QUAT },
     propellantKg,
     massProps,
-    flightAssist: true,
+    // Pure Newtonian spaceflight by default: momentum never stops or slows down unless player brakes or toggles Assist ON
+    flightAssist: false,
     xrayMode: false,
     pilotG: {
       linearAccelMps2: { x: 0, y: 0, z: 0 },
@@ -142,6 +159,14 @@ export function createInitialFlightState(
       radiusMeters: g.radiusMeters,
       cleared: false,
     })),
+    targets: createInitialTargets(),
+    turret: createInitialTurretState(),
+    projectiles: createInitialProjectilePool(),
+    lastCombatEvent: {
+      fired: false,
+      hitPositionWorld: null,
+      targetDestroyed: false,
+    },
     elapsedSeconds: 0,
     courseComplete: false,
     courseClearTimeSec: null,
@@ -358,6 +383,20 @@ export function stepFlightSimulation(
       }
     }
   }
+
+  // 10. Advance Gun Turret, Swept Ballistics & Target Drones
+  state.lastCombatEvent = stepCombatSimulation(
+    currTruePos,
+    state.velocityWorld,
+    state.orientation,
+    state.pilotG.gMagnitude,
+    state.turret,
+    state.targets,
+    state.projectiles,
+    Boolean(input.fireTurret),
+    state.elapsedSeconds,
+    dt
+  );
 
   if (allCleared && !state.courseComplete) {
     state.courseComplete = true;
