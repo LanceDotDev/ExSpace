@@ -1,0 +1,6 @@
+{
+  "name": "Aegis Orbital — 6-DOF Spaceflight Prototype",
+  "description": "Interactive 3D Newtonian 6-DOF space combat flight prototype featuring dynamic propellant mass, floating origin precision, pilot-seat G-force telemetry, and X-ray internal module cutaway.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
