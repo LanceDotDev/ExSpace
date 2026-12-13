@@ -1,9 +1,11 @@
-// (a) Does: Tracks 64-bit DoubleVector3 orbital position, recenters the scene beyond 2,000m, and spawns reference cubes.
+// (a) Does: Tracks 64-bit orbital coordinates, recenters the scene beyond 2,000m, and spawns reference cubes.
 // (b) Reads: Player ship Transform position, thresholdMeters, and greybox reference field settings.
-// (c) Modifies: Scene root GameObject positions, playerShip Rigidbody.position, OriginOffset, and ShiftCount.
+// (c) Modifies: Scene root transforms, physics sync, OriginOffset, ShiftCount, and OriginShifted listeners.
 
+using System;
 using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
 
 namespace OrbitalSim.Core.FloatingOrigin
@@ -11,7 +13,7 @@ namespace OrbitalSim.Core.FloatingOrigin
     /// <summary>
     /// Tracks true 64-bit orbital coordinates (DoubleVector3) and recenters the Unity scene
     /// whenever the player ship exceeds thresholdMeters (default 2,000m) from (0,0,0).
-    /// Also generates a deterministic field of stationary greybox reference cubes for visual velocity cues.
+    /// Raises OriginShifted so world-space simulation pools (e.g., SweptBallisticsManager) stay synced.
     /// </summary>
     public sealed class FloatingOrigin : MonoBehaviour
     {
@@ -28,10 +30,19 @@ namespace OrbitalSim.Core.FloatingOrigin
         [SerializeField] private float cubeSizeMeters = 18f;
 
         private readonly List<GameObject> _rootCache = new List<GameObject>(32);
+        private Rigidbody _playerRigidbody;
+        private float _sqrThresholdMeters;
 
+        /// <summary>Invoked immediately after the scene shifts by -shiftDelta so decoupled world-space pools stay synced.</summary>
+        public event Action<Vector3> OriginShifted;
+
+        /// <summary>Accumulated 64-bit world coordinate of Unity's current (0,0,0) origin.</summary>
         public DoubleVector3 OriginOffset { get; private set; }
+
+        /// <summary>Total number of origin recentering shifts performed since Awake/reset.</summary>
         public int ShiftCount { get; private set; }
 
+        /// <summary>True 64-bit orbital position of the player ship in meters.</summary>
         public DoubleVector3 TrueOrbitalPosition =>
             playerShip != null
                 ? OriginOffset + playerShip.position
@@ -39,13 +50,23 @@ namespace OrbitalSim.Core.FloatingOrigin
 
         private void Awake()
         {
-            OriginOffset = DoubleVector3.Zero;
-            ShiftCount = 0;
+            ResetOriginState();
+
+            if (playerShip != null)
+            {
+                playerShip.TryGetComponent(out _playerRigidbody);
+            }
 
             if (spawnReferenceCubesOnAwake)
             {
-                SpawnReferenceCubeField();
+                GenerateReferenceCubeField();
             }
+        }
+
+        private void OnValidate()
+        {
+            thresholdMeters = Mathf.Max(250f, thresholdMeters);
+            _sqrThresholdMeters = thresholdMeters * thresholdMeters;
         }
 
         private void LateUpdate()
@@ -53,12 +74,25 @@ namespace OrbitalSim.Core.FloatingOrigin
             if (playerShip == null) return;
 
             Vector3 localPos = playerShip.position;
-            if (localPos.magnitude <= thresholdMeters) return;
+            // Compare squared magnitude to avoid sqrt every rendered frame
+            if (localPos.sqrMagnitude <= _sqrThresholdMeters) return;
 
-            RecenterOrigin(localPos);
+            RecenterSceneAroundPlayer(localPos);
         }
 
-        private void RecenterOrigin(Vector3 shiftDelta)
+        /// <summary>Resets accumulated 64-bit origin counters for Fast Enter Play Mode safety.</summary>
+        public void ResetOriginState()
+        {
+            OriginOffset = DoubleVector3.Zero;
+            ShiftCount = 0;
+            _sqrThresholdMeters = thresholdMeters * thresholdMeters;
+        }
+
+        /// <summary>
+        /// Shifts all active scene root GameObjects by -shiftDelta so the player returns near (0,0,0),
+        /// syncs physics colliders, and notifies world-space simulation listeners.
+        /// </summary>
+        private void RecenterSceneAroundPlayer(Vector3 shiftDelta)
         {
             OriginOffset += DoubleVector3.FromVector3(shiftDelta);
 
@@ -73,16 +107,23 @@ namespace OrbitalSim.Core.FloatingOrigin
                 root.transform.position -= shiftDelta;
             }
 
-            // Ensure Rigidbody physics interpolation stays synced with shifted transform
-            if (playerShip.TryGetComponent<Rigidbody>(out Rigidbody rb))
+            if (_playerRigidbody != null)
             {
-                rb.position = playerShip.position;
+                _playerRigidbody.position = playerShip.position;
             }
 
+            // Ensure swept Physics.Raycasts see shifted collider transforms immediately
+            UnityEngine.Physics.SyncTransforms();
+
             ShiftCount++;
+            OriginShifted?.Invoke(shiftDelta);
         }
 
-        private void SpawnReferenceCubeField()
+        /// <summary>
+        /// Generates a deterministic field of stationary greybox cubes spaced 500-2,000m+ apart
+        /// so velocity, drift, and FloatingOrigin recentering remain clearly readable.
+        /// </summary>
+        private void GenerateReferenceCubeField()
         {
             if (referenceCubesParent == null)
             {
@@ -93,32 +134,33 @@ namespace OrbitalSim.Core.FloatingOrigin
             // Deterministic seeded RNG so cube positions are reproducible across Play sessions
             System.Random rng = new System.Random(1984);
 
-            // Guarantee a primary target cube directly ahead along +Z at 1,500m and 3,000m
-            CreateReferenceCube("RefCube_Forward_1500m", new Vector3(0f, 0f, 1500f), cubeSizeMeters * 1.6f);
-            CreateReferenceCube("RefCube_Forward_3000m", new Vector3(80f, 25f, 3000f), cubeSizeMeters * 2.0f);
+            // Guarantee primary forward markers along +Z at 1,500m and 3,000m
+            SpawnReferenceCube("RefCube_Forward_1500m", new Vector3(0f, 0f, 1500f), cubeSizeMeters * 1.6f);
+            SpawnReferenceCube("RefCube_Forward_3000m", new Vector3(80f, 25f, 3000f), cubeSizeMeters * 2.0f);
 
-            List<Vector3> placed = new List<Vector3>(cubeCount)
+            List<Vector3> placedPositions = new List<Vector3>(cubeCount)
             {
                 new Vector3(0f, 0f, 1500f),
                 new Vector3(80f, 25f, 3000f)
             };
 
+            float sqrMinSpacing = minSpacingMeters * minSpacingMeters;
             int attempts = 0;
-            while (placed.Count < cubeCount && attempts < cubeCount * 12)
+
+            while (placedPositions.Count < cubeCount && attempts < cubeCount * 12)
             {
                 attempts++;
-                float z = LerpRange(rng, -2000f, maxFieldRangeMeters);
-                float x = LerpRange(rng, -2800f, 2800f);
-                float y = LerpRange(rng, -1600f, 1600f);
+                float z = SampleDeterministicRange(rng, -2000f, maxFieldRangeMeters);
+                float x = SampleDeterministicRange(rng, -2800f, 2800f);
+                float y = SampleDeterministicRange(rng, -1600f, 1600f);
                 Vector3 candidate = new Vector3(x, y, z);
 
-                // Keep clear of initial spawn area
-                if (candidate.magnitude < minSpacingMeters) continue;
+                if (candidate.sqrMagnitude < sqrMinSpacing) continue;
 
                 bool tooClose = false;
-                for (int i = 0; i < placed.Count; i++)
+                for (int i = 0; i < placedPositions.Count; i++)
                 {
-                    if ((placed[i] - candidate).sqrMagnitude < minSpacingMeters * minSpacingMeters)
+                    if ((placedPositions[i] - candidate).sqrMagnitude < sqrMinSpacing)
                     {
                         tooClose = true;
                         break;
@@ -127,13 +169,14 @@ namespace OrbitalSim.Core.FloatingOrigin
 
                 if (tooClose) continue;
 
-                placed.Add(candidate);
+                placedPositions.Add(candidate);
                 float size = cubeSizeMeters * (0.7f + (float)rng.NextDouble() * 1.1f);
-                CreateReferenceCube($"RefCube_{placed.Count:00}", candidate, size);
+                SpawnReferenceCube($"RefCube_{placedPositions.Count:00}", candidate, size);
             }
         }
 
-        private void CreateReferenceCube(string cubeName, Vector3 worldPos, float size)
+        /// <summary>Creates a trigger-only greybox cube primitive without shadow-casting overhead.</summary>
+        private void SpawnReferenceCube(string cubeName, Vector3 worldPos, float size)
         {
             GameObject cube = GameObject.CreatePrimitive(PrimitiveType.Cube);
             cube.name = cubeName;
@@ -141,13 +184,20 @@ namespace OrbitalSim.Core.FloatingOrigin
             cube.transform.position = worldPos;
             cube.transform.localScale = new Vector3(size, size, size);
 
-            if (cube.TryGetComponent<Collider>(out Collider col))
+            if (cube.TryGetComponent(out Collider col))
             {
                 col.isTrigger = true;
             }
+
+            if (cube.TryGetComponent(out Renderer rend))
+            {
+                rend.shadowCastingMode = ShadowCastingMode.Off;
+                rend.receiveShadows = false;
+            }
         }
 
-        private static float LerpRange(System.Random rng, float min, float max)
+        /// <summary>Returns a deterministic random float in [min, max] using System.Random.</summary>
+        private static float SampleDeterministicRange(System.Random rng, float min, float max)
         {
             return min + (float)rng.NextDouble() * (max - min);
         }

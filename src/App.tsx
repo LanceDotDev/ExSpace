@@ -12,6 +12,7 @@ import {
   TitleScreen,
   UnitySpecModal,
 } from './components/GameModals';
+import { BlueprintModal } from './components/BlueprintModal';
 
 const INITIAL_TELEMETRY: HudTelemetrySnapshot = {
   speedMps: 0,
@@ -39,11 +40,20 @@ const INITIAL_TELEMETRY: HudTelemetrySnapshot = {
   activeGateDistM: 280,
   targetsRemaining: 6,
   totalTargets: 6,
+  collectiblesCollected: 0,
+  totalCollectibles: 6,
+  lastPickupLabel: '',
+  lastPickupActive: false,
+  radarBlips: [],
   shotsFired: 0,
   hitsScored: 0,
   lastHitLabel: '',
   lastHitActive: false,
   fireActive: false,
+  cannonActive: false,
+  rocketActive: false,
+  freeLookAimActive: false,
+  turretMode: 'ai-track',
   elapsedSeconds: 0,
   courseClearTimeSec: null,
 };
@@ -63,6 +73,7 @@ export default function App() {
   const [telemetry, setTelemetry] = useState<HudTelemetrySnapshot>(INITIAL_TELEMETRY);
   const [completionSnapshot, setCompletionSnapshot] = useState<HudTelemetrySnapshot | null>(null);
   const [showUnitySpec, setShowUnitySpec] = useState(false);
+  const [showBlueprint, setShowBlueprint] = useState(false);
 
   const actionsRef = useRef<FlightActionsHandle | null>(null);
 
@@ -76,6 +87,7 @@ export default function App() {
       document.activeElement.blur();
     }
     setShowUnitySpec(false);
+    setShowBlueprint(false);
     setCompletionSnapshot(null);
     document.body.dataset.state = 'playing';
     setGameState('playing');
@@ -106,7 +118,7 @@ export default function App() {
 
   // Bind Enter / Space on Title Screen to launch flight
   useEffect(() => {
-    if (gameState !== 'title' || showUnitySpec) return;
+    if (gameState !== 'title' || showUnitySpec || showBlueprint) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Enter' || e.code === 'Space') {
         e.preventDefault();
@@ -115,7 +127,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [gameState, showUnitySpec, startPlaying]);
+  }, [gameState, showUnitySpec, showBlueprint, startPlaying]);
 
   return (
     <main className="relative h-screen w-screen overflow-hidden bg-[#05080f]">
@@ -131,6 +143,7 @@ export default function App() {
         <TitleScreen
           onStart={startPlaying}
           onOpenSpec={() => setShowUnitySpec(true)}
+          onOpenBlueprint={() => setShowBlueprint(true)}
         />
       )}
 
@@ -139,6 +152,10 @@ export default function App() {
           telemetry={telemetry}
           actionsRef={actionsRef}
           onPause={() => setGameState('paused')}
+          onOpenBlueprint={() => {
+            setGameState('paused');
+            setShowBlueprint(true);
+          }}
         />
       )}
 
@@ -156,6 +173,7 @@ export default function App() {
             setGameState('title');
           }}
           onOpenSpec={() => setShowUnitySpec(true)}
+          onOpenBlueprint={() => setShowBlueprint(true)}
         />
       )}
 
@@ -169,6 +187,10 @@ export default function App() {
 
       {showUnitySpec && (
         <UnitySpecModal onClose={() => setShowUnitySpec(false)} />
+      )}
+
+      {showBlueprint && (
+        <BlueprintModal onClose={() => setShowBlueprint(false)} />
       )}
     </main>
   );

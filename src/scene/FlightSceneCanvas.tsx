@@ -22,6 +22,12 @@ import {
   getNearestActiveTarget,
   solveBallisticLeadPoint,
 } from '../sim/combatSystem';
+import {
+  RadarBlip,
+  RadarInputEntity,
+  computeRadarBlips,
+  projectDirectionEdgeClamped,
+} from '../sim/hudProjection';
 import { rotateVec3ByQuat } from '../sim/mathTypes';
 
 export type GameScreenState = 'title' | 'playing' | 'paused' | 'gameover';
@@ -53,11 +59,20 @@ export interface HudTelemetrySnapshot {
   activeGateDistM: number;
   targetsRemaining: number;
   totalTargets: number;
+  collectiblesCollected: number;
+  totalCollectibles: number;
+  lastPickupLabel: string;
+  lastPickupActive: boolean;
+  radarBlips: RadarBlip[];
   shotsFired: number;
   hitsScored: number;
   lastHitLabel: string;
   lastHitActive: boolean;
   fireActive: boolean;
+  cannonActive: boolean;
+  rocketActive: boolean;
+  freeLookAimActive: boolean;
+  turretMode: 'ai-track' | 'manual-cursor';
   elapsedSeconds: number;
   courseClearTimeSec: number | null;
 }
@@ -71,6 +86,9 @@ export interface FlightActionsHandle {
   setBrakeHeld: (held: boolean) => void;
   setOverburnHeld: (held: boolean) => void;
   setFireHeld: (held: boolean) => void;
+  setCannonsHeld: (held: boolean) => void;
+  setRocketsHeld: (held: boolean) => void;
+  setFreeLookHeld: (held: boolean) => void;
 }
 
 interface FlightSceneCanvasProps {
@@ -91,6 +109,10 @@ const _camCurrentLook = new THREE.Vector3();
 const _shipWorldPos = new THREE.Vector3();
 const _shipQuat = new THREE.Quaternion();
 const _projVec = new THREE.Vector3();
+const _aimRayDir = new THREE.Vector3();
+const _freeLookDirLocal = new THREE.Vector3();
+const _freeLookDirWorld = new THREE.Vector3();
+const _shipUpWorld = new THREE.Vector3();
 
 function detectSoftwareGl(): boolean {
   try {
@@ -118,6 +140,13 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
   const gateMarkerRef = useRef<HTMLDivElement | null>(null);
   const gateDistSpanRef = useRef<HTMLSpanElement | null>(null);
   const progradeMarkerRef = useRef<HTMLDivElement | null>(null);
+  const progradeArrowRef = useRef<HTMLDivElement | null>(null);
+  const progradeSpeedSpanRef = useRef<HTMLSpanElement | null>(null);
+  const mouseAimCursorRef = useRef<HTMLDivElement | null>(null);
+  const mouseAimRingRef = useRef<SVGCircleElement | null>(null);
+  const mouseAimDotRef = useRef<SVGCircleElement | null>(null);
+  const mouseAimLabelRef = useRef<HTMLSpanElement | null>(null);
+  const shipBoreRef = useRef<HTMLDivElement | null>(null);
   const targetMarkerRef = useRef<HTMLDivElement | null>(null);
   const targetInfoSpanRef = useRef<HTMLSpanElement | null>(null);
   const leadPipRef = useRef<HTMLDivElement | null>(null);
@@ -209,9 +238,18 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
     let uiBrakeHeld = false;
     let uiOverburnHeld = false;
     let uiFireHeld = false;
+    let uiCannonsHeld = false;
+    let uiRocketsHeld = false;
+    let uiFreeLookHeld = false;
     let mouseFireDown = false;
+    let mouseCannonDown = false;
+    let mouseRocketDown = false;
     let completedEmitted = false;
     let lastClearedCount = 0;
+    let freeLookAzimuth = 0;
+    let freeLookPitch = 0.14;
+    let wasFreeLookHeld = false;
+    let lockedShipForwardWorld: { x: number; y: number; z: number } | null = null;
 
     // Viewport dimensions backed by ResizeObserver
     let viewWidth = container.clientWidth || window.innerWidth;
@@ -227,15 +265,49 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
     const resizeObs = new ResizeObserver(syncSize);
     resizeObs.observe(container);
 
-    // Input tracking
+    // Input tracking (War Thunder Mouse Aim cursor + C Free-Track Gun override)
     const keysDown = new Set<string>();
-    const pointerOffset = { x: 0, y: 0, active: false };
+    const mouseAim = {
+      xPx: viewWidth * 0.5,
+      yPx: viewHeight * 0.5,
+      nx: 0,
+      ny: 0,
+      active: false,
+    };
 
     const buildSnapshot = (): HudTelemetrySnapshot => {
       const truePos = getTrueOrbitalPosition(sim.floatingOrigin);
       const activeGate = getActiveGate(sim);
       const clearedCount = sim.gates.filter((g) => g.cleared).length;
       const targetsAlive = sim.targets.filter((t) => !t.destroyed).length;
+      const lockTarget = getNearestActiveTarget(truePos, sim.orientation, sim.targets);
+
+      const radarEntities: RadarInputEntity[] = [];
+      for (const t of sim.targets) {
+        if (t.destroyed) continue;
+        radarEntities.push({
+          id: `enemy-${t.id}`,
+          kind: 'enemy',
+          worldPosition: t.worldPosition,
+          locked: lockTarget?.id === t.id,
+        });
+      }
+      for (const pod of sim.collectibles) {
+        if (pod.collected) continue;
+        radarEntities.push({
+          id: `pod-${pod.id}`,
+          kind: 'collectible',
+          worldPosition: pod.worldPosition,
+        });
+      }
+      if (activeGate) {
+        radarEntities.push({
+          id: `gate-${activeGate.id}`,
+          kind: 'gate',
+          worldPosition: activeGate.worldPosition,
+        });
+      }
+
       return {
         speedMps: lengthVec3(sim.velocityWorld),
         propellantKg: sim.propellantKg,
@@ -267,11 +339,20 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         activeGateDistM: activeGate ? getGateDistanceMeters(sim, activeGate) : 0,
         targetsRemaining: targetsAlive,
         totalTargets: sim.targets.length,
+        collectiblesCollected: sim.collectiblesCollected,
+        totalCollectibles: sim.collectibles.length,
+        lastPickupLabel: sim.lastPickupLabel,
+        lastPickupActive: sim.lastPickupTimerSec > 0,
+        radarBlips: computeRadarBlips(truePos, sim.orientation, radarEntities, 2500),
         shotsFired: sim.turret.shotsFired,
         hitsScored: sim.turret.hitsScored,
         lastHitLabel: sim.turret.lastHitLabel,
         lastHitActive: sim.turret.lastHitTimerSec > 0,
         fireActive: uiFireHeld || mouseFireDown || keysDown.has('KeyF'),
+        cannonActive: uiCannonsHeld || mouseCannonDown || keysDown.has('KeyG'),
+        rocketActive: uiRocketsHeld || mouseRocketDown || keysDown.has('KeyT'),
+        freeLookAimActive: uiFreeLookHeld || keysDown.has('KeyC'),
+        turretMode: sim.turret.mode,
         elapsedSeconds: sim.elapsedSeconds,
         courseClearTimeSec: sim.courseClearTimeSec,
       };
@@ -287,10 +368,22 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       uiBrakeHeld = false;
       uiOverburnHeld = false;
       uiFireHeld = false;
+      uiCannonsHeld = false;
+      uiRocketsHeld = false;
+      uiFreeLookHeld = false;
       mouseFireDown = false;
+      mouseCannonDown = false;
+      mouseRocketDown = false;
+      freeLookAzimuth = 0;
+      freeLookPitch = 0.14;
+      wasFreeLookHeld = false;
+      lockedShipForwardWorld = null;
       keysDown.clear();
-      pointerOffset.x = 0;
-      pointerOffset.y = 0;
+      mouseAim.active = false;
+      mouseAim.nx = 0;
+      mouseAim.ny = 0;
+      mouseAim.xPx = viewWidth * 0.5;
+      mouseAim.yPx = viewHeight * 0.5;
       _camCurrentLook.set(0, 0, -25);
       camera.position.set(0, 5.2, 18.5);
       callbacksRef.current.onTelemetry(buildSnapshot());
@@ -332,6 +425,15 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       setFireHeld: (held: boolean) => {
         uiFireHeld = held;
       },
+      setCannonsHeld: (held: boolean) => {
+        uiCannonsHeld = held;
+      },
+      setRocketsHeld: (held: boolean) => {
+        uiRocketsHeld = held;
+      },
+      setFreeLookHeld: (held: boolean) => {
+        uiFreeLookHeld = held;
+      },
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -366,11 +468,18 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       uiBrakeHeld = false;
       uiOverburnHeld = false;
       uiFireHeld = false;
+      uiCannonsHeld = false;
+      uiRocketsHeld = false;
+      uiFreeLookHeld = false;
       mouseFireDown = false;
+      mouseCannonDown = false;
+      mouseRocketDown = false;
       isDraggingInspect = false;
-      pointerOffset.active = false;
-      pointerOffset.x = 0;
-      pointerOffset.y = 0;
+      wasFreeLookHeld = false;
+      lockedShipForwardWorld = null;
+      mouseAim.active = false;
+      mouseAim.nx = 0;
+      mouseAim.ny = 0;
     };
 
     const onPointerMove = (e: PointerEvent) => {
@@ -388,18 +497,14 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         return;
       }
 
-      // Gentle mouse-aim deadzone near screen center so ship stays steady at rest
-      const nx = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-      const ny = ((e.clientY - rect.top) / rect.height) * 2 - 1;
-      const deadzone = 0.14;
-      const mapAxis = (v: number) => {
-        const abs = Math.abs(v);
-        if (abs < deadzone) return 0;
-        return Math.sign(v) * ((abs - deadzone) / (1 - deadzone));
-      };
-      pointerOffset.x = mapAxis(nx);
-      pointerOffset.y = mapAxis(ny);
-      pointerOffset.active = true;
+      // War Thunder Mouse Aim cursor tracks viewport coordinates directly
+      const px = e.clientX - rect.left;
+      const py = e.clientY - rect.top;
+      mouseAim.xPx = px;
+      mouseAim.yPx = py;
+      mouseAim.nx = (px / rect.width) * 2 - 1;
+      mouseAim.ny = -(py / rect.height) * 2 + 1;
+      mouseAim.active = true;
     };
 
     const onPointerDown = (e: PointerEvent) => {
@@ -413,23 +518,36 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         } else {
           mouseFireDown = true;
         }
-      } else if (e.button === 2 && cameraMode === 'inspect') {
-        isDraggingInspect = true;
-        lastDragX = e.clientX;
-        lastDragY = e.clientY;
+      } else if (e.button === 1) {
+        e.preventDefault();
+        mouseRocketDown = true;
+      } else if (e.button === 2) {
+        if (cameraMode === 'inspect') {
+          isDraggingInspect = true;
+          lastDragX = e.clientX;
+          lastDragY = e.clientY;
+        } else {
+          mouseCannonDown = true;
+        }
       }
     };
 
     const onPointerUp = () => {
       isDraggingInspect = false;
       mouseFireDown = false;
+      mouseCannonDown = false;
+      mouseRocketDown = false;
     };
 
     const onPointerLeave = () => {
-      pointerOffset.active = false;
-      pointerOffset.x = 0;
-      pointerOffset.y = 0;
+      mouseAim.active = false;
       isDraggingInspect = false;
+    };
+
+    const onContextMenu = (e: MouseEvent) => {
+      if (gameStateRef.current === 'playing') {
+        e.preventDefault();
+      }
     };
 
     window.addEventListener('keydown', onKeyDown);
@@ -438,6 +556,7 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
     document.addEventListener('visibilitychange', clearInputs);
     renderer.domElement.addEventListener('pointermove', onPointerMove);
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    renderer.domElement.addEventListener('contextmenu', onContextMenu);
     window.addEventListener('pointerup', onPointerUp);
     renderer.domElement.addEventListener('pointerleave', onPointerLeave);
 
@@ -474,13 +593,15 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       frameId = window.setTimeout(poll, 5);
     }
 
-    const readFlightInput = (): FlightControlInput => {
+    const readFlightInput = (freeLookHeld: boolean): FlightControlInput => {
       const throttleForward =
         (keysDown.has('KeyW') ? 1 : 0) - (keysDown.has('KeyS') ? 1 : 0);
       const strafeRight =
         (keysDown.has('KeyD') ? 1 : 0) - (keysDown.has('KeyA') ? 1 : 0);
+      const strafeDownHeld =
+        keysDown.has('ControlLeft') || keysDown.has('ControlRight');
       const strafeUp =
-        (keysDown.has('Space') ? 1 : 0) - (keysDown.has('KeyC') ? 1 : 0);
+        (keysDown.has('Space') ? 1 : 0) - (strafeDownHeld ? 1 : 0);
       const roll =
         (keysDown.has('KeyQ') ? 1 : 0) - (keysDown.has('KeyE') ? 1 : 0);
 
@@ -489,11 +610,60 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       const keyYaw =
         (keysDown.has('ArrowLeft') ? 1 : 0) - (keysDown.has('ArrowRight') ? 1 : 0);
 
-      // Combine keyboard pitch/yaw with subtle mouse-aim when not in inspect drag mode
-      const mousePitch =
-        pointerOffset.active && cameraMode !== 'inspect' ? -pointerOffset.y * 0.72 : 0;
-      const mouseYaw =
-        pointerOffset.active && cameraMode !== 'inspect' ? -pointerOffset.x * 0.72 : 0;
+      let desiredForwardWorld: { x: number; y: number; z: number } | null = null;
+      let manualAimWorldPoint: { x: number; y: number; z: number } | null = null;
+
+      if (cameraMode !== 'inspect') {
+        camera.updateMatrixWorld();
+        if (mouseAim.active) {
+          _aimRayDir
+            .set(mouseAim.nx, mouseAim.ny, 0.5)
+            .unproject(camera)
+            .sub(camera.position)
+            .normalize();
+        } else {
+          camera.getWorldDirection(_aimRayDir);
+        }
+
+        if (freeLookHeld) {
+          // Holding C: freeze/shift mouse control off ship body (hold pre-C heading unless arrow keys override)
+          // and route the mouse cursor ray directly to the dorsal turret for manual gun aiming!
+          if (!wasFreeLookHeld) {
+            lockedShipForwardWorld = rotateVec3ByQuat({ x: 0, y: 0, z: -1 }, sim.orientation);
+          }
+          if (Math.abs(keyPitch) >= 0.05 || Math.abs(keyYaw) >= 0.05) {
+            lockedShipForwardWorld = null;
+          }
+          desiredForwardWorld = lockedShipForwardWorld;
+
+          const trueShipPos = getTrueOrbitalPosition(sim.floatingOrigin);
+          const lockTarget = getNearestActiveTarget(trueShipPos, sim.orientation, sim.targets);
+          let convDist = 420;
+          if (lockTarget) {
+            const d = Math.hypot(
+              lockTarget.worldPosition.x - trueShipPos.x,
+              lockTarget.worldPosition.y - trueShipPos.y,
+              lockTarget.worldPosition.z - trueShipPos.z
+            );
+            convDist = THREE.MathUtils.clamp(d, 60, 2400);
+          }
+          const orig = sim.floatingOrigin.originOffset;
+          manualAimWorldPoint = {
+            x: camera.position.x + _aimRayDir.x * convDist + orig.x,
+            y: camera.position.y + _aimRayDir.y * convDist + orig.y,
+            z: camera.position.z + _aimRayDir.z * convDist + orig.z,
+          };
+        } else {
+          // Default Mode: Mouse steers ONLY the ship body; turret uses automated AI lead tracking
+          lockedShipForwardWorld = null;
+          if (mouseAim.active) {
+            desiredForwardWorld = { x: _aimRayDir.x, y: _aimRayDir.y, z: _aimRayDir.z };
+          }
+        }
+      } else {
+        lockedShipForwardWorld = null;
+      }
+      wasFreeLookHeld = freeLookHeld;
 
       return {
         throttleForward,
@@ -501,11 +671,15 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
           uiOverburnHeld || keysDown.has('ShiftLeft') || keysDown.has('ShiftRight'),
         strafeRight,
         strafeUp,
-        pitch: THREE.MathUtils.clamp(keyPitch + mousePitch, -1, 1),
-        yaw: THREE.MathUtils.clamp(keyYaw + mouseYaw, -1, 1),
+        pitch: keyPitch,
+        yaw: keyYaw,
         roll,
         brake: uiBrakeHeld || keysDown.has('KeyB'),
         fireTurret: uiFireHeld || mouseFireDown || keysDown.has('KeyF'),
+        fireCannons: uiCannonsHeld || mouseCannonDown || keysDown.has('KeyG'),
+        fireRockets: uiRocketsHeld || mouseRocketDown || keysDown.has('KeyT'),
+        desiredForwardWorld,
+        manualAimWorldPoint,
       };
     };
 
@@ -527,21 +701,26 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       elapsedTotal += dt;
 
       const mode = gameStateRef.current;
+      const freeLookHeld =
+        mode === 'playing' && (uiFreeLookHeld || keysDown.has('KeyC'));
 
       if (mode === 'playing') {
         if (wasPausedOrTitle) {
           audio.unlock();
           wasPausedOrTitle = false;
         }
-        const input = readFlightInput();
+        const input = readFlightInput(freeLookHeld);
         accumulator += dt;
         while (accumulator >= FIXED_DT) {
           stepFlightSimulation(sim, input, FIXED_DT);
-          if (sim.lastCombatEvent.fired) {
+          if (sim.lastCombatEvent.fired || sim.lastCombatEvent.firedCannon || sim.lastCombatEvent.firedRocket) {
             audio.playTurretShot();
           }
           if (sim.lastCombatEvent.hitPositionWorld) {
             audio.playTargetHit(sim.lastCombatEvent.targetDestroyed);
+          }
+          if (sim.lastCombatEvent.collectedPodName) {
+            audio.playCollectiblePickup();
           }
           accumulator -= FIXED_DT;
         }
@@ -584,6 +763,15 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         sim.orientation.w
       );
 
+      // Update Free-Track camera azimuth/pitch (active while holding C, smoothly re-centers when released)
+      const targetFreeAz = freeLookHeld && mouseAim.active ? mouseAim.nx * 2.35 : 0;
+      const targetFreePitch =
+        freeLookHeld && mouseAim.active
+          ? THREE.MathUtils.clamp(0.14 + mouseAim.ny * 0.88, -0.72, 1.02)
+          : 0.14;
+      freeLookAzimuth = THREE.MathUtils.damp(freeLookAzimuth, targetFreeAz, 9, dt);
+      freeLookPitch = THREE.MathUtils.damp(freeLookPitch, targetFreePitch, 9, dt);
+
       // Camera Choreography
       if (mode === 'title') {
         // Live World Camera Tour orbiting the Corvette
@@ -598,12 +786,23 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         _camCurrentLook.set(_shipWorldPos.x - 3.2, _shipWorldPos.y, _shipWorldPos.z);
         camera.lookAt(_camCurrentLook);
       } else if (cameraMode === 'cockpit') {
-        // Nose Pilot Seat First-Person Camera
+        // Nose Pilot Seat First-Person Camera (supports C free-look tracking)
         _camDesiredOffset.set(0, 0.72, -7.2).applyQuaternion(_shipQuat).add(_shipWorldPos);
-        _camDesiredLook.set(0, 0.55, -55).applyQuaternion(_shipQuat).add(_shipWorldPos);
+        _freeLookDirLocal.set(
+          Math.sin(freeLookAzimuth) * Math.cos(freeLookPitch),
+          Math.sin(freeLookPitch),
+          -Math.cos(freeLookAzimuth) * Math.cos(freeLookPitch)
+        );
+        _camDesiredLook
+          .copy(_freeLookDirLocal)
+          .multiplyScalar(55)
+          .applyQuaternion(_shipQuat)
+          .add(_camDesiredOffset);
+        _shipUpWorld.set(0, 1, 0).applyQuaternion(_shipQuat);
         camera.position.copy(_camDesiredOffset);
-        camera.quaternion.copy(_shipQuat);
-        // Subtle FOV kick under high main-drive thrust
+        camera.up.lerp(_shipUpWorld, 1 - Math.exp(-8 * dt)).normalize();
+        camera.lookAt(_camDesiredLook);
+
         const targetFov = 68 + sim.thrusterVisuals.mainDriveIntensity * 7.5;
         camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 7, dt);
         camera.updateProjectionMatrix();
@@ -620,17 +819,34 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         _camCurrentLook.lerp(_shipWorldPos, 1 - Math.exp(-10 * dt));
         camera.lookAt(_camCurrentLook);
       } else {
-        // Chase Cam with exponential damping + trauma shake on high-G overburn
-        _camDesiredOffset.set(0, 5.4, 20.5).applyQuaternion(_shipQuat).add(_shipWorldPos);
-        _camDesiredLook.set(0, 0.9, -28).applyQuaternion(_shipQuat).add(_shipWorldPos);
+        // Chase Cam + Free-Look Orbit when holding C
+        _shipUpWorld.set(0, 1, 0).applyQuaternion(_shipQuat);
+        const freeActiveBlend =
+          Math.abs(freeLookAzimuth) > 0.015 || Math.abs(freeLookPitch - 0.14) > 0.015 || freeLookHeld;
 
-        const dampAlpha = 1 - Math.exp(-8.5 * dt);
+        if (freeActiveBlend) {
+          const cosP = Math.cos(freeLookPitch);
+          _freeLookDirLocal.set(
+            Math.sin(freeLookAzimuth) * cosP,
+            Math.sin(freeLookPitch),
+            -Math.cos(freeLookAzimuth) * cosP
+          );
+          _freeLookDirWorld.copy(_freeLookDirLocal).applyQuaternion(_shipQuat).normalize();
+          _camDesiredOffset
+            .copy(_shipWorldPos)
+            .addScaledVector(_freeLookDirWorld, -21.5)
+            .addScaledVector(_shipUpWorld, 4.4);
+          _camDesiredLook.copy(_shipWorldPos).addScaledVector(_freeLookDirWorld, 45);
+        } else {
+          _camDesiredOffset.set(0, 5.4, 20.5).applyQuaternion(_shipQuat).add(_shipWorldPos);
+          _camDesiredLook.set(0, 0.9, -28).applyQuaternion(_shipQuat).add(_shipWorldPos);
+        }
+
+        const dampAlpha = 1 - Math.exp(-9.5 * dt);
         camera.position.lerp(_camDesiredOffset, dampAlpha);
-        _camCurrentLook.lerp(_camDesiredLook, 1 - Math.exp(-11 * dt));
+        _camCurrentLook.lerp(_camDesiredLook, 1 - Math.exp(-12 * dt));
 
-        // Maintain ship-relative dorsal up smoothly
-        _camTargetPos.set(0, 1, 0).applyQuaternion(_shipQuat);
-        camera.up.lerp(_camTargetPos, 1 - Math.exp(-6 * dt)).normalize();
+        camera.up.lerp(_shipUpWorld, 1 - Math.exp(-6 * dt)).normalize();
         camera.lookAt(_camCurrentLook);
 
         const targetFov = 62 + sim.thrusterVisuals.mainDriveIntensity * 6;
@@ -662,6 +878,7 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       spaceEnv.update(sim, camera.position, elapsedTotal);
       combatVisuals.update(
         sim.targets,
+        sim.collectibles,
         sim.projectiles,
         sim.floatingOrigin.originOffset,
         sim.lastCombatEvent,
@@ -693,20 +910,88 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
           gateMarkerRef.current.style.opacity = '0';
         }
 
+        // EVE-Online-style Edge-Clamped Prograde Momentum / Inertia Indicator
         const proDir = getProgradeDirectionWorld(sim);
+        const speedNow = lengthVec3(sim.velocityWorld);
         if (progradeMarkerRef.current && proDir) {
-          const px = camera.position.x + proDir.x * 120;
-          const py = camera.position.y + proDir.y * 120;
-          const pz = camera.position.z + proDir.z * 120;
-          const pt = projectToScreen(px, py, pz);
-          if (pt && pt.x >= 20 && pt.x <= viewWidth - 20 && pt.y >= 20 && pt.y <= viewHeight - 20) {
-            progradeMarkerRef.current.style.opacity = '0.88';
-            progradeMarkerRef.current.style.transform = `translate3d(${pt.x.toFixed(1)}px, ${pt.y.toFixed(1)}px, 0)`;
-          } else {
-            progradeMarkerRef.current.style.opacity = '0';
+          const edgePt = projectDirectionEdgeClamped(
+            proDir,
+            {
+              x: camera.quaternion.x,
+              y: camera.quaternion.y,
+              z: camera.quaternion.z,
+              w: camera.quaternion.w,
+            },
+            camera.fov,
+            viewWidth,
+            viewHeight,
+            34
+          );
+          progradeMarkerRef.current.style.opacity = '0.95';
+          progradeMarkerRef.current.style.transform = `translate3d(${edgePt.x.toFixed(1)}px, ${edgePt.y.toFixed(1)}px, 0)`;
+          if (progradeArrowRef.current) {
+            if (edgePt.edgeClamped) {
+              progradeArrowRef.current.style.opacity = '1';
+              const deg = (edgePt.edgeAngleRad * 180) / Math.PI + 90;
+              progradeArrowRef.current.style.transform = `rotate(${deg.toFixed(1)}deg)`;
+              progradeArrowRef.current.style.color = edgePt.behindCamera ? '#fbbf24' : '#38bdf8';
+            } else {
+              progradeArrowRef.current.style.opacity = '0';
+            }
+          }
+          if (progradeSpeedSpanRef.current) {
+            progradeSpeedSpanRef.current.textContent = `${Math.round(speedNow)} m/s`;
+            progradeSpeedSpanRef.current.style.color = edgePt.behindCamera ? '#fcd34d' : '#7dd3fc';
           }
         } else if (progradeMarkerRef.current) {
           progradeMarkerRef.current.style.opacity = '0';
+        }
+
+        // War Thunder Ship-Steer Cursor (default) OR Manual Gun Cursor (holding C)
+        if (mouseAimCursorRef.current) {
+          if (cameraMode !== 'inspect') {
+            const cx = mouseAim.active ? mouseAim.xPx : viewWidth * 0.5;
+            const cy = mouseAim.active ? mouseAim.yPx : viewHeight * 0.5;
+            mouseAimCursorRef.current.style.opacity = '0.94';
+            mouseAimCursorRef.current.style.transform = `translate3d(${cx.toFixed(1)}px, ${cy.toFixed(1)}px, 0)`;
+
+            if (mouseAimRingRef.current) {
+              mouseAimRingRef.current.setAttribute(
+                'stroke',
+                freeLookHeld ? '#f87171' : '#e2e8f0'
+              );
+              mouseAimRingRef.current.setAttribute(
+                'stroke-dasharray',
+                freeLookHeld ? 'none' : '5 4'
+              );
+            }
+            if (mouseAimDotRef.current) {
+              mouseAimDotRef.current.setAttribute(
+                'fill',
+                freeLookHeld ? '#f87171' : '#fbbf24'
+              );
+            }
+            if (mouseAimLabelRef.current) {
+              mouseAimLabelRef.current.textContent = freeLookHeld ? 'GUN AIM' : '';
+            }
+          } else {
+            mouseAimCursorRef.current.style.opacity = '0';
+          }
+        }
+
+        if (shipBoreRef.current) {
+          const forwardWorld = rotateVec3ByQuat({ x: 0, y: 0, z: -1 }, sim.orientation);
+          const borePt = projectToScreen(
+            _shipWorldPos.x + forwardWorld.x * 320,
+            _shipWorldPos.y + forwardWorld.y * 320,
+            _shipWorldPos.z + forwardWorld.z * 320
+          );
+          if (borePt && cameraMode !== 'inspect') {
+            shipBoreRef.current.style.opacity = '0.78';
+            shipBoreRef.current.style.transform = `translate3d(${borePt.x.toFixed(1)}px, ${borePt.y.toFixed(1)}px, 0)`;
+          } else {
+            shipBoreRef.current.style.opacity = '0';
+          }
         }
 
         // Target Lock Box + Ballistic Lead Pip projection
@@ -749,7 +1034,7 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
               leadWorld.z - sim.floatingOrigin.originOffset.z
             );
             if (lPt && lPt.x >= 20 && lPt.x <= viewWidth - 20 && lPt.y >= 20 && lPt.y <= viewHeight - 20) {
-              leadPipRef.current.style.opacity = '0.95';
+              leadPipRef.current.style.opacity = '0.96';
               leadPipRef.current.style.transform = `translate3d(${lPt.x.toFixed(1)}px, ${lPt.y.toFixed(1)}px, 0)`;
             } else {
               leadPipRef.current.style.opacity = '0';
@@ -771,13 +1056,15 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       } else {
         if (gateMarkerRef.current) gateMarkerRef.current.style.opacity = '0';
         if (progradeMarkerRef.current) progradeMarkerRef.current.style.opacity = '0';
+        if (mouseAimCursorRef.current) mouseAimCursorRef.current.style.opacity = '0';
+        if (shipBoreRef.current) shipBoreRef.current.style.opacity = '0';
         if (targetMarkerRef.current) targetMarkerRef.current.style.opacity = '0';
         if (leadPipRef.current) leadPipRef.current.style.opacity = '0';
         if (vignetteRef.current) vignetteRef.current.style.opacity = '0';
       }
 
-      // Throttled HUD React state push (~12 Hz)
-      if (nowMs - lastTelemetryPush >= 85) {
+      // Throttled HUD React state push (~15 Hz for smooth radar minimap updates)
+      if (nowMs - lastTelemetryPush >= 65) {
         lastTelemetryPush = nowMs;
         callbacksRef.current.onTelemetry(buildSnapshot());
       }
@@ -807,6 +1094,7 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       document.removeEventListener('visibilitychange', clearInputs);
       renderer.domElement.removeEventListener('pointermove', onPointerMove);
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      renderer.domElement.removeEventListener('contextmenu', onContextMenu);
       window.removeEventListener('pointerup', onPointerUp);
       renderer.domElement.removeEventListener('pointerleave', onPointerLeave);
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
@@ -843,20 +1131,79 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         }}
       />
 
-      {/* Projected Prograde Velocity Vector Marker */}
+      {/* EVE-Online-Style Edge-Clamped Prograde Momentum / Inertia Indicator */}
       <div
         ref={progradeMarkerRef}
         aria-hidden="true"
-        className={`pointer-events-none fixed left-0 top-0 -ml-3 -mt-3 opacity-0 ${
+        className={`pointer-events-none fixed left-0 top-0 -ml-4 -mt-4 opacity-0 flex flex-col items-center ${
           gameState !== 'playing' ? 'hidden' : ''
         }`}
       >
-        <svg width="24" height="24" viewBox="0 0 24 24" className="text-sky-300">
-          <circle cx="12" cy="12" r="6" fill="none" stroke="currentColor" strokeWidth="1.5" />
-          <line x1="12" y1="2" x2="12" y2="6" stroke="currentColor" strokeWidth="1.5" />
-          <line x1="2" y1="12" x2="6" y2="12" stroke="currentColor" strokeWidth="1.5" />
-          <line x1="18" y1="12" x2="22" y2="12" stroke="currentColor" strokeWidth="1.5" />
+        <div className="relative h-8 w-8 flex items-center justify-center">
+          <div
+            ref={progradeArrowRef}
+            className="absolute inset-0 flex items-start justify-center opacity-0"
+          >
+            <svg width="14" height="10" viewBox="0 0 14 10" className="-mt-2">
+              <polygon points="7,0 13,9 7,6.5 1,9" fill="currentColor" />
+            </svg>
+          </div>
+          <svg width="24" height="24" viewBox="0 0 24 24" className="text-sky-300">
+            <circle cx="12" cy="12" r="5.5" fill="none" stroke="currentColor" strokeWidth="1.6" />
+            <line x1="12" y1="2" x2="12" y2="6" stroke="currentColor" strokeWidth="1.6" />
+            <line x1="2" y1="12" x2="6" y2="12" stroke="currentColor" strokeWidth="1.6" />
+            <line x1="18" y1="12" x2="22" y2="12" stroke="currentColor" strokeWidth="1.6" />
+          </svg>
+        </div>
+        <span
+          ref={progradeSpeedSpanRef}
+          className="text-[10px] font-mono-tabular text-sky-300 hud-text-stroke whitespace-nowrap"
+        >
+          0 m/s
+        </span>
+      </div>
+
+      {/* War Thunder Ship Nose Boresight Marker */}
+      <div
+        ref={shipBoreRef}
+        aria-hidden="true"
+        className={`pointer-events-none fixed left-0 top-0 -ml-2.5 -mt-2.5 opacity-0 ${
+          gameState !== 'playing' ? 'hidden' : ''
+        }`}
+      >
+        <svg width="20" height="20" viewBox="0 0 20 20" className="text-slate-200/80">
+          <line x1="10" y1="2" x2="10" y2="7" stroke="currentColor" strokeWidth="1.4" />
+          <line x1="10" y1="13" x2="10" y2="18" stroke="currentColor" strokeWidth="1.4" />
+          <line x1="2" y1="10" x2="7" y2="10" stroke="currentColor" strokeWidth="1.4" />
+          <line x1="13" y1="10" x2="18" y2="10" stroke="currentColor" strokeWidth="1.4" />
         </svg>
+      </div>
+
+      {/* War Thunder Ship-Body Steering Cursor / C-Held Manual Gun Cursor */}
+      <div
+        ref={mouseAimCursorRef}
+        aria-hidden="true"
+        className={`pointer-events-none fixed left-0 top-0 -ml-5 -mt-5 opacity-0 flex flex-col items-center ${
+          gameState !== 'playing' ? 'hidden' : ''
+        }`}
+      >
+        <svg width="40" height="40" viewBox="0 0 40 40">
+          <circle
+            ref={mouseAimRingRef}
+            cx="20"
+            cy="20"
+            r="14"
+            fill="none"
+            stroke="#e2e8f0"
+            strokeWidth="1.3"
+            strokeDasharray="5 4"
+          />
+          <circle ref={mouseAimDotRef} cx="20" cy="20" r="2.2" fill="#fbbf24" />
+        </svg>
+        <span
+          ref={mouseAimLabelRef}
+          className="text-[9px] font-mono-tabular tracking-wider text-red-300 hud-text-stroke whitespace-nowrap"
+        />
       </div>
 
       {/* Projected Active Orbital Gate Reticle */}

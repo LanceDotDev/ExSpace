@@ -1,14 +1,19 @@
 import React, { useState } from 'react';
-import { Code2, Play, RotateCcw, X } from 'lucide-react';
+import { Code2, Layers, Play, RotateCcw, X } from 'lucide-react';
 import { UNITY_BLUEPRINT_SCRIPTS } from '../data/unityBlueprint';
 import type { HudTelemetrySnapshot } from '../scene/FlightSceneCanvas';
 
 interface TitleScreenProps {
   onStart: () => void;
   onOpenSpec: () => void;
+  onOpenBlueprint: () => void;
 }
 
-export const TitleScreen: React.FC<TitleScreenProps> = ({ onStart, onOpenSpec }) => {
+export const TitleScreen: React.FC<TitleScreenProps> = ({
+  onStart,
+  onOpenSpec,
+  onOpenBlueprint,
+}) => {
   return (
     <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-6 sm:p-10">
       {/* Subtle left negative-space gradient scrim so typography reads crisply over stars */}
@@ -63,6 +68,16 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({ onStart, onOpenSpec })
 
           <button
             type="button"
+            onClick={onOpenBlueprint}
+            className="inline-flex items-center gap-2 rounded-md border border-slate-600 px-4 py-3 text-sm font-medium text-slate-200 hover:border-amber-400 hover:text-amber-300 transition-colors cursor-pointer whitespace-nowrap"
+            style={{ backgroundColor: 'rgba(10, 16, 29, 0.85)' }}
+          >
+            <Layers className="h-4 w-4" />
+            <span>Blueprint Map</span>
+          </button>
+
+          <button
+            type="button"
             onClick={onOpenSpec}
             className="inline-flex items-center gap-2 rounded-md border border-slate-600 px-4 py-3 text-sm font-medium text-slate-200 hover:border-sky-400 hover:text-sky-300 transition-colors cursor-pointer whitespace-nowrap"
             style={{ backgroundColor: 'rgba(10, 16, 29, 0.85)' }}
@@ -75,8 +90,9 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({ onStart, onOpenSpec })
 
       {/* Single Flat Borderless Control Hint Line */}
       <div className="text-xs text-slate-400 tracking-wide">
-        W/S Thrust · A/D Strafe · Space/C Vertical · Q/E Roll · Arrows/Mouse Pitch &amp; Yaw ·
-        LMB/F Fire Turret · Shift Overburn · Z Flight Assist · X X-Ray Hull · Esc Pause
+        Mouse Steer Ship · Hold C Free-Track Cam + Manual Guns · LMB/F PDS (AI Auto-Lead) · RMB/G
+        Bow Cannons · T Rockets · W/S Thrust · A/D Strafe · Space/Ctrl Vertical · Q/E Roll · Shift
+        Overburn · B Brake · Z Assist
       </div>
     </div>
   );
@@ -87,6 +103,7 @@ interface PauseModalProps {
   onRestart: () => void;
   onReturnToTitle: () => void;
   onOpenSpec: () => void;
+  onOpenBlueprint: () => void;
 }
 
 export const PauseModal: React.FC<PauseModalProps> = ({
@@ -94,6 +111,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
   onRestart,
   onReturnToTitle,
   onOpenSpec,
+  onOpenBlueprint,
 }) => {
   return (
     <div
@@ -128,6 +146,13 @@ export const PauseModal: React.FC<PauseModalProps> = ({
             className="w-full rounded-md border border-slate-700 bg-slate-900 px-4 py-2.5 text-sm font-medium text-slate-200 hover:border-slate-500 transition-colors cursor-pointer"
           >
             Restart Course
+          </button>
+          <button
+            type="button"
+            onClick={onOpenBlueprint}
+            className="w-full rounded-md border border-slate-700 bg-slate-900 px-4 py-2.5 text-sm font-medium text-amber-300 hover:border-amber-500 transition-colors cursor-pointer"
+          >
+            View Corvette Blueprint &amp; Modules
           </button>
           <button
             type="button"

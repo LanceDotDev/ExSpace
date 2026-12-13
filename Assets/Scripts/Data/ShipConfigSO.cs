@@ -1,11 +1,15 @@
 // (a) Does: Defines tunable spacecraft mass, propulsion, inertia, Flight Assist, and future Level 2-6 metadata.
 // (b) Reads: Serialized Unity Inspector values stored on ShipConfigSO ScriptableObject assets.
-// (c) Modifies: None directly; provides read-only configuration data to flight and assist systems.
+// (c) Modifies: Clamps inspector invariants in OnValidate; provides read-only config data to flight systems.
 
 using UnityEngine;
 
 namespace OrbitalSim.Data
 {
+    /// <summary>
+    /// Data-driven configuration asset for a spacecraft chassis, propulsion suite, PilotSeat geometry,
+    /// Flight Assist tuning gains, and placeholder attributes for Levels 2-6 systems.
+    /// </summary>
     [CreateAssetMenu(
         fileName = "DefaultCorvetteConfig",
         menuName = "OrbitalSim/Ship Config",
@@ -13,9 +17,9 @@ namespace OrbitalSim.Data
     public sealed class ShipConfigSO : ScriptableObject
     {
         [Header("Mass & Propellant")]
-        [Tooltip("Structural dry mass of the spacecraft in kilograms.")]
+        [Tooltip("Structural dry mass of the modular Corvette chassis and modules in kilograms.")]
         [Min(100f)]
-        public float dryMassKg = 45000f;
+        public float dryMassKg = 47600f;
 
         [Tooltip("Starting reaction mass (propellant) in kilograms.")]
         [Min(0f)]
@@ -46,15 +50,15 @@ namespace OrbitalSim.Data
         [Min(0f)]
         public float rcsLinearThrustN = 420000f;
 
-        [Tooltip("RCS rotational torque around local Pitch (X), Yaw (Y), and Roll (Z) axes (N·m).")]
+        [Tooltip("RCS rotational torque around local Pitch (X), Yaw (Y), and Roll (Z) axes (N*m).")]
         public Vector3 rcsRotationalTorqueNm = new Vector3(240000f, 240000f, 195000f);
 
         [Header("Inertia & Crew Geometry")]
-        [Tooltip("Diagonal inertia tensor at dry mass in ship-local frame (kg·m²).")]
+        [Tooltip("Diagonal inertia tensor at dry mass in ship-local frame (kg*m^2).")]
         public Vector3 baseInertiaTensor = new Vector3(1800000f, 1850000f, 320000f);
 
-        [Tooltip("Local offset of the Pilot Seat from the ship Center of Mass (meters, +Z is forward).")]
-        public Vector3 pilotSeatLocalOffset = new Vector3(0f, 0f, 15f);
+        [Tooltip("Local offset of the Bow CIC Pilot Seat from ship Center of Mass (meters, +Z is forward).")]
+        public Vector3 pilotSeatLocalOffset = new Vector3(0f, 0.15f, 8.0f);
 
         [Header("Flight Assist Gains")]
         [Tooltip("Proportional gain for Flight Assist linear velocity damping.")]
@@ -87,5 +91,17 @@ namespace OrbitalSim.Data
 
         [Tooltip("Requires unobstructed exterior hull mounting (turrets, radiators, main drive bell).")]
         public bool requiresExteriorMount = false;
+
+        /// <summary>Total launch mass (dry chassis + starting propellant) in kilograms.</summary>
+        public float StartingTotalMassKg => Mathf.Max(100f, dryMassKg) + Mathf.Max(0f, startingPropellantKg);
+
+        /// <summary>Ensures designer-entered mass, inertia, and torque invariants stay physically valid.</summary>
+        private void OnValidate()
+        {
+            dryMassKg = Mathf.Max(100f, dryMassKg);
+            startingPropellantKg = Mathf.Max(0f, startingPropellantKg);
+            baseInertiaTensor = Vector3.Max(Vector3.one * 100f, baseInertiaTensor);
+            rcsRotationalTorqueNm = Vector3.Max(Vector3.one * 10f, rcsRotationalTorqueNm);
+        }
     }
 }

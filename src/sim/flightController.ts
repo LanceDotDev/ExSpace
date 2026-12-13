@@ -32,10 +32,12 @@ import {
   updatePilotGStrain,
 } from './gForceSolver';
 import {
+  CollectiblePod,
   CombatStepEvent,
   ProjectileBolt,
   TargetDrone,
   TurretState,
+  createInitialCollectibles,
   createInitialProjectilePool,
   createInitialTargets,
   createInitialTurretState,
@@ -59,8 +61,16 @@ export interface FlightControlInput {
   roll: number;
   /** Active velocity-nulling brake (B) */
   brake: boolean;
-  /** Fire dorsal gun turret (LMB / F) */
+  /** Fire Dorsal & Ventral 40mm PDS turrets (LMB / F) */
   fireTurret?: boolean;
+  /** Fire Twin Fixed Bow Railgun Cannons (RMB / G) */
+  fireCannons?: boolean;
+  /** Launch Guided Micro-Rocket Salvo from VLS cells (T) */
+  fireRockets?: boolean;
+  /** War Thunder-style Mouse Aim target forward direction in world space */
+  desiredForwardWorld?: Vec3 | null;
+  /** War Thunder-style Mouse Aim 3D convergence point for manual turret aiming */
+  manualAimWorldPoint?: DoubleVector3 | null;
 }
 
 export interface OrbitalGate {
@@ -80,6 +90,9 @@ export interface ActiveThrusterVisuals {
   rcsRight: number;
   rcsUp: number;
   rcsDown: number;
+  rcsPitch: number; // -1 (nose down) .. +1 (nose up)
+  rcsYaw: number; // -1 (yaw right) .. +1 (yaw left)
+  rcsRoll: number; // -1 (roll right) .. +1 (roll left)
   rcsAngularIntensity: number;
 }
 
@@ -97,6 +110,10 @@ export interface FlightSimulationState {
   thrusterVisuals: ActiveThrusterVisuals;
   gates: OrbitalGate[];
   targets: TargetDrone[];
+  collectibles: CollectiblePod[];
+  collectiblesCollected: number;
+  lastPickupLabel: string;
+  lastPickupTimerSec: number;
   turret: TurretState;
   projectiles: ProjectileBolt[];
   lastCombatEvent: CombatStepEvent;
@@ -150,6 +167,9 @@ export function createInitialFlightState(
       rcsRight: 0,
       rcsUp: 0,
       rcsDown: 0,
+      rcsPitch: 0,
+      rcsYaw: 0,
+      rcsRoll: 0,
       rcsAngularIntensity: 0,
     },
     gates: INITIAL_ORBITAL_GATES.map((g, idx) => ({
@@ -160,12 +180,19 @@ export function createInitialFlightState(
       cleared: false,
     })),
     targets: createInitialTargets(),
+    collectibles: createInitialCollectibles(),
+    collectiblesCollected: 0,
+    lastPickupLabel: '',
+    lastPickupTimerSec: 0,
     turret: createInitialTurretState(),
     projectiles: createInitialProjectilePool(),
     lastCombatEvent: {
       fired: false,
+      firedCannon: false,
+      firedRocket: false,
       hitPositionWorld: null,
       targetDestroyed: false,
+      collectedPodName: null,
     },
     elapsedSeconds: 0,
     courseComplete: false,
@@ -256,21 +283,47 @@ export function stepFlightSimulation(
     propellantBurnKg += config.rcs.burnRateKgPerSec * clamp(rcsThrustMag / rcsMax, 0, 1.5) * dt;
   }
 
-  // 3. Angular Torque + Flight Assist angular stabilization
+  // 3. Angular Torque: Manual Keys OR War Thunder Mouse-Aim Attitude Controller + Flight Assist damping
   const maxTorque = config.rcs.angularTorqueNm;
+  let pitchInput = clamp(input.pitch, -1, 1);
+  let yawInput = clamp(input.yaw, -1, 1);
+  const manualRotOverride = Math.abs(pitchInput) >= 0.05 || Math.abs(yawInput) >= 0.05;
+  const usingMouseAim = !manualRotOverride && Boolean(input.desiredForwardWorld);
+
+  if (usingMouseAim && input.desiredForwardWorld) {
+    const dirLocal = normalizeVec3(
+      inverseRotateVec3ByQuat(input.desiredForwardWorld, state.orientation)
+    );
+    // Cross product of ship forward (0,0,-1) with dirLocal yields exact pitch (+X) and yaw (+Y) errors
+    let errPitch = dirLocal.y;
+    let errYaw = -dirLocal.x;
+    if (dirLocal.z > 0) {
+      // Target direction is >90 deg off nose: command crisp max-authority turn
+      const planar = Math.hypot(errPitch, errYaw);
+      if (planar > 1e-4) {
+        errPitch /= planar;
+        errYaw /= planar;
+      } else {
+        errYaw = 1;
+      }
+    }
+    pitchInput = clamp(errPitch * 2.8 - state.angularVelocityLocal.x * 1.45, -1, 1);
+    yawInput = clamp(errYaw * 2.8 - state.angularVelocityLocal.y * 1.45, -1, 1);
+  }
+
   let torqueLocal: Vec3 = {
-    x: hasPropellant ? clamp(input.pitch, -1, 1) * maxTorque.x : 0,
-    y: hasPropellant ? clamp(input.yaw, -1, 1) * maxTorque.y : 0,
+    x: hasPropellant ? pitchInput * maxTorque.x : 0,
+    y: hasPropellant ? yawInput * maxTorque.y : 0,
     z: hasPropellant ? clamp(input.roll, -1, 1) * maxTorque.z : 0,
   };
 
   const inertia = state.massProps.inertiaTensorDiag;
   if (hasPropellant && (state.flightAssist || input.brake)) {
     const angGain = 4.6;
-    if (Math.abs(input.pitch) < 0.05) {
+    if (!usingMouseAim && Math.abs(input.pitch) < 0.05) {
       torqueLocal.x += clamp(-state.angularVelocityLocal.x * inertia.x * angGain, -maxTorque.x, maxTorque.x);
     }
-    if (Math.abs(input.yaw) < 0.05) {
+    if (!usingMouseAim && Math.abs(input.yaw) < 0.05) {
       torqueLocal.y += clamp(-state.angularVelocityLocal.y * inertia.y * angGain, -maxTorque.y, maxTorque.y);
     }
     if (Math.abs(input.roll) < 0.05) {
@@ -366,6 +419,9 @@ export function stepFlightSimulation(
     rcsRight: netForceLocal.x < -5000 ? clamp(-netForceLocal.x / rcsMax, 0, 1) : 0,
     rcsUp: netForceLocal.y < -5000 ? clamp(-netForceLocal.y / rcsMax, 0, 1) : 0,
     rcsDown: netForceLocal.y > 5000 ? clamp(netForceLocal.y / rcsMax, 0, 1) : 0,
+    rcsPitch: clamp(torqueLocal.x / maxTorque.x, -1, 1),
+    rcsYaw: clamp(torqueLocal.y / maxTorque.y, -1, 1),
+    rcsRoll: clamp(torqueLocal.z / maxTorque.z, -1, 1),
     rcsAngularIntensity: clamp(torqueNorm * 0.65, 0, 1),
   };
 
@@ -384,7 +440,7 @@ export function stepFlightSimulation(
     }
   }
 
-  // 10. Advance Gun Turret, Swept Ballistics & Target Drones
+  // 10. Advance PDS Turrets, Bow Railgun Cannons, VLS Rockets & Target Drones
   state.lastCombatEvent = stepCombatSimulation(
     currTruePos,
     state.velocityWorld,
@@ -394,9 +450,38 @@ export function stepFlightSimulation(
     state.targets,
     state.projectiles,
     Boolean(input.fireTurret),
+    Boolean(input.fireCannons),
+    Boolean(input.fireRockets),
+    input.manualAimWorldPoint ?? null,
     state.elapsedSeconds,
     dt
   );
+
+  // 11. Swept Collectible Pod Pickup Check
+  if (state.lastPickupTimerSec > 0) {
+    state.lastPickupTimerSec = Math.max(0, state.lastPickupTimerSec - dt);
+  }
+  for (const pod of state.collectibles) {
+    if (pod.pickupBurstTimerSec > 0) {
+      pod.pickupBurstTimerSec = Math.max(0, pod.pickupBurstTimerSec - dt);
+    }
+    if (pod.collected) continue;
+    const distSq = segmentToPointDistSq(prevTruePos, currTruePos, pod.worldPosition);
+    const pickupRadius = pod.radiusMeters + 5;
+    if (distSq <= pickupRadius * pickupRadius) {
+      pod.collected = true;
+      pod.pickupBurstTimerSec = 0.45;
+      state.collectiblesCollected += 1;
+      state.propellantKg = Math.min(
+        config.propellantTank.maxPropellantKg,
+        state.propellantKg + pod.propellantRewardKg
+      );
+      state.massProps = calculateShipMassProperties(config, state.propellantKg);
+      state.lastPickupLabel = `Recovered ${pod.name} (+${pod.propellantRewardKg} kg)`;
+      state.lastPickupTimerSec = 2.0;
+      state.lastCombatEvent.collectedPodName = pod.name;
+    }
+  }
 
   if (allCleared && !state.courseComplete) {
     state.courseComplete = true;

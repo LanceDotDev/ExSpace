@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import {
   TURRET_MAX_PROJECTILES,
+  type CollectiblePod,
   type CombatStepEvent,
   type ProjectileBolt,
   type TargetDrone,
@@ -11,6 +12,7 @@ export interface CombatVisualsRig {
   spawnHitBurst: (worldPos: DoubleVector3, isKill: boolean) => void;
   update: (
     targets: TargetDrone[],
+    collectibles: CollectiblePod[],
     projectiles: ProjectileBolt[],
     originOffset: DoubleVector3,
     combatEvt: CombatStepEvent,
@@ -36,8 +38,8 @@ const _dir = new THREE.Vector3();
 const _up = new THREE.Vector3(0, 1, 0);
 
 /**
- * Renders composite armored target drones, pooled hypervelocity tracer bolts,
- * and a zero-GC pooled hit/explosion spark ring buffer.
+ * Renders composite armored target drones, pooled hypervelocity PDS tracers,
+ * Twin Bow Railgun streaks, Guided VLS Micro-Rockets, and hit spark bursts.
  */
 export function createCombatVisuals(scene: THREE.Scene): CombatVisualsRig {
   const disposables: Array<{ dispose: () => void }> = [];
@@ -105,17 +107,62 @@ export function createCombatVisuals(scene: THREE.Scene): CombatVisualsRig {
     droneVisuals.push({ root, hull, ring, core, hullMat });
   }
 
-  // 2. Pooled Hypervelocity Tracer Bolts (InstancedMesh)
+  // 1b. Collectible Fuel / Salvage Pods (Glowing Emerald-Teal Beacons)
+  const collectibleGeo = new THREE.OctahedronGeometry(3.2, 0);
+  const collectibleRingGeo = new THREE.TorusGeometry(5.2, 0.35, 6, 16);
+  const collectibleCoreMat = new THREE.MeshStandardMaterial({
+    color: 0x34d399,
+    emissive: 0x10b981,
+    emissiveIntensity: 1.05,
+    roughness: 0.25,
+    metalness: 0.3,
+  });
+  const collectibleRingMat = new THREE.MeshBasicMaterial({
+    color: 0x6ee7b7,
+    transparent: true,
+    opacity: 0.72,
+  });
+  disposables.push(collectibleGeo, collectibleRingGeo, collectibleCoreMat, collectibleRingMat);
+
+  const collectibleVisuals: Array<{ root: THREE.Group; ring: THREE.Mesh }> = [];
+  for (let i = 0; i < 6; i++) {
+    const root = new THREE.Group();
+    const core = new THREE.Mesh(collectibleGeo, collectibleCoreMat);
+    const ring = new THREE.Mesh(collectibleRingGeo, collectibleRingMat);
+    root.add(core, ring);
+    scene.add(root);
+    collectibleVisuals.push({ root, ring });
+  }
+
+  // 2A. Pooled PDS Tracer Bolts (Warm Amber InstancedMesh)
   const boltGeo = new THREE.CylinderGeometry(0.16, 0.16, 11.5, 6);
   boltGeo.rotateX(Math.PI / 2);
-  const boltMat = new THREE.MeshBasicMaterial({
-    color: 0xfef08a,
-  });
+  const boltMat = new THREE.MeshBasicMaterial({ color: 0xfef08a });
   disposables.push(boltGeo, boltMat);
   const boltInstanced = new THREE.InstancedMesh(boltGeo, boltMat, TURRET_MAX_PROJECTILES);
   boltInstanced.frustumCulled = false;
   boltInstanced.count = 0;
   scene.add(boltInstanced);
+
+  // 2B. Pooled Bow Railgun Cannon Streaks (Bright Cyan AP Slugs)
+  const cannonGeo = new THREE.CylinderGeometry(0.24, 0.24, 22, 8);
+  cannonGeo.rotateX(Math.PI / 2);
+  const cannonMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
+  disposables.push(cannonGeo, cannonMat);
+  const cannonInstanced = new THREE.InstancedMesh(cannonGeo, cannonMat, TURRET_MAX_PROJECTILES);
+  cannonInstanced.frustumCulled = false;
+  cannonInstanced.count = 0;
+  scene.add(cannonInstanced);
+
+  // 2C. Pooled Guided Micro-Rockets (Orange-Red Burner Missiles)
+  const rocketGeo = new THREE.ConeGeometry(0.45, 5.5, 8);
+  rocketGeo.rotateX(Math.PI / 2);
+  const rocketMat = new THREE.MeshBasicMaterial({ color: 0xfb923c });
+  disposables.push(rocketGeo, rocketMat);
+  const rocketInstanced = new THREE.InstancedMesh(rocketGeo, rocketMat, TURRET_MAX_PROJECTILES);
+  rocketInstanced.frustumCulled = false;
+  rocketInstanced.count = 0;
+  scene.add(rocketInstanced);
 
   // 3. Pooled Hit / Explosion Sparks Ring Buffer (InstancedMesh)
   const sparkGeo = new THREE.OctahedronGeometry(0.65, 0);
@@ -166,6 +213,7 @@ export function createCombatVisuals(scene: THREE.Scene): CombatVisualsRig {
 
   const update = (
     targets: TargetDrone[],
+    collectibles: CollectiblePod[],
     projectiles: ProjectileBolt[],
     originOffset: DoubleVector3,
     combatEvt: CombatStepEvent,
@@ -196,7 +244,6 @@ export function createCombatVisuals(scene: THREE.Scene): CombatVisualsRig {
 
       const baseScale = t.radiusMeters / 7.5;
       if (t.destroyed) {
-        // 0.4s KO dissolve shrink + tumble
         const frac = Math.max(0.01, t.koTimerSec / 0.4);
         vis.root.scale.setScalar(baseScale * frac);
         vis.root.rotation.x += dt * 7.5;
@@ -207,15 +254,43 @@ export function createCombatVisuals(scene: THREE.Scene): CombatVisualsRig {
         vis.ring.rotation.x = elapsedSec * 0.8 + i;
       }
 
-      if (t.hitFlashTimerSec > 0) {
-        vis.hull.material = flashMat;
+      vis.hull.material = t.hitFlashTimerSec > 0 ? flashMat : vis.hullMat;
+    }
+
+    // Update Collectible Salvage / Propellant Pods
+    for (let i = 0; i < collectibles.length; i++) {
+      const pod = collectibles[i];
+      const vis = collectibleVisuals[i];
+      if (!vis) continue;
+
+      if (pod.collected && pod.pickupBurstTimerSec <= 0) {
+        vis.root.visible = false;
+        continue;
+      }
+
+      vis.root.visible = true;
+      vis.root.position.set(
+        pod.worldPosition.x - originOffset.x,
+        pod.worldPosition.y - originOffset.y,
+        pod.worldPosition.z - originOffset.z
+      );
+      if (pod.collected) {
+        const frac = Math.max(0.01, pod.pickupBurstTimerSec / 0.45);
+        vis.root.scale.setScalar(1 + (1 - frac) * 1.4);
+        vis.root.rotation.y += dt * 12;
       } else {
-        vis.hull.material = vis.hullMat;
+        vis.root.scale.setScalar(1);
+        vis.root.rotation.y = elapsedSec * 1.1 + i * 0.9;
+        vis.ring.rotation.x = elapsedSec * 1.6;
+        vis.ring.rotation.z = elapsedSec * 0.9;
       }
     }
 
-    // Update active tracer bolts
+    // Update active projectiles split by kind (PDS, Cannon, Rocket)
     let boltCount = 0;
+    let cannonCount = 0;
+    let rocketCount = 0;
+
     for (let i = 0; i < projectiles.length; i++) {
       const p = projectiles[i];
       if (!p.active) continue;
@@ -232,12 +307,22 @@ export function createCombatVisuals(scene: THREE.Scene): CombatVisualsRig {
       }
       _dummy.scale.set(1, 1, 1);
       _dummy.updateMatrix();
-      boltInstanced.setMatrixAt(boltCount++, _dummy.matrix);
+
+      if (p.kind === 'cannon') {
+        cannonInstanced.setMatrixAt(cannonCount++, _dummy.matrix);
+      } else if (p.kind === 'rocket') {
+        rocketInstanced.setMatrixAt(rocketCount++, _dummy.matrix);
+      } else {
+        boltInstanced.setMatrixAt(boltCount++, _dummy.matrix);
+      }
     }
+
     boltInstanced.count = boltCount;
-    if (boltCount > 0) {
-      boltInstanced.instanceMatrix.needsUpdate = true;
-    }
+    if (boltCount > 0) boltInstanced.instanceMatrix.needsUpdate = true;
+    cannonInstanced.count = cannonCount;
+    if (cannonCount > 0) cannonInstanced.instanceMatrix.needsUpdate = true;
+    rocketInstanced.count = rocketCount;
+    if (rocketCount > 0) rocketInstanced.instanceMatrix.needsUpdate = true;
 
     // Update pooled hit sparks
     let sparkCount = 0;
@@ -265,9 +350,7 @@ export function createCombatVisuals(scene: THREE.Scene): CombatVisualsRig {
       sparkInstanced.setMatrixAt(sparkCount++, _dummy.matrix);
     }
     sparkInstanced.count = sparkCount;
-    if (sparkCount > 0) {
-      sparkInstanced.instanceMatrix.needsUpdate = true;
-    }
+    if (sparkCount > 0) sparkInstanced.instanceMatrix.needsUpdate = true;
   };
 
   return {
