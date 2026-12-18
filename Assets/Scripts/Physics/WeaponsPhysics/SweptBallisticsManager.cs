@@ -35,6 +35,8 @@ namespace OrbitalSim.Physics.WeaponsPhysics
         [SerializeField] private float projectileLifetimeSec = 2.5f;
         [SerializeField] private LayerMask hitMask = ~0;
 
+        private static readonly Quaternion CapsuleAlignRotation = Quaternion.Euler(90f, 0f, 0f);
+
         private ProjectileSlot[] _pool;
         private RaycastHit[] _raycastHitBuffer;
         private int _ringCursor;
@@ -89,7 +91,7 @@ namespace OrbitalSim.Physics.WeaponsPhysics
             slot.visualTransform.position = worldPos;
             if (worldVelocity.sqrMagnitude > 0.01f)
             {
-                slot.visualTransform.rotation = Quaternion.LookRotation(worldVelocity.normalized) * Quaternion.Euler(90f, 0f, 0f);
+                slot.visualTransform.rotation = Quaternion.LookRotation(worldVelocity.normalized) * CapsuleAlignRotation;
             }
             slot.visualObject.SetActive(true);
         }

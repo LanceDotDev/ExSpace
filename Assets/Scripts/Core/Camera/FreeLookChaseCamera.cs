@@ -58,8 +58,9 @@ namespace OrbitalSim.Core.Camera
                 targetPitch = Mathf.Clamp(0.14f + ny * maxPitchDeg * Mathf.Deg2Rad, -0.72f, 1.02f);
             }
 
-            _freeAzimuthRad = Mathf.Lerp(_freeAzimuthRad, targetAz, 1f - Mathf.Exp(-9f * dt));
-            _freePitchRad = Mathf.Lerp(_freePitchRad, targetPitch, 1f - Mathf.Exp(-9f * dt));
+            float freeLookBlend = 1f - Mathf.Exp(-9f * dt);
+            _freeAzimuthRad = Mathf.Lerp(_freeAzimuthRad, targetAz, freeLookBlend);
+            _freePitchRad = Mathf.Lerp(_freePitchRad, targetPitch, freeLookBlend);
 
             bool blendFreeLook = freeLookHeld || Mathf.Abs(_freeAzimuthRad) > 0.015f || Mathf.Abs(_freePitchRad - 0.14f) > 0.015f;
             Vector3 desiredPos;

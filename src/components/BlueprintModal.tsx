@@ -130,8 +130,8 @@ export const CORVETTE_BLUEPRINT_MODULES: BlueprintModuleMapping[] = [
       'Pressurized 40mm tungsten-sabot feed drum & ballistic fire-control computer beneath the first 3x3 dorsal hardpoint ring.',
     gummiStarfieldRole: '1x1 Internal Utility / Magazine Cube (3x3 Radial Hardpoints)',
     pins: [
-      { view: 'Top', xPct: 26.4, yPct: 31.0 },
-      { view: 'Side', xPct: 26.4, yPct: 72.8 },
+      { view: 'Top', xPct: 26.2, yPct: 31.0 },
+      { view: 'Side', xPct: 26.2, yPct: 72.8 },
       { view: 'Isometric', xPct: 73.2, yPct: 29.0 },
     ],
   },
@@ -147,8 +147,8 @@ export const CORVETTE_BLUEPRINT_MODULES: BlueprintModuleMapping[] = [
       'Magnetic confinement fusion reactor centered near hull CoM, flanked by EVA airlocks and universal Starfield/Gummi equipment ports.',
     gummiStarfieldRole: 'Core Reactor Hab / Equipment Ring + 8-Facet Dock Ports',
     pins: [
-      { view: 'Top', xPct: 30.8, yPct: 31.0 },
-      { view: 'Side', xPct: 30.8, yPct: 72.8 },
+      { view: 'Top', xPct: 32.0, yPct: 31.0 },
+      { view: 'Side', xPct: 32.0, yPct: 72.8 },
       { view: 'Isometric', xPct: 77.2, yPct: 25.2 },
     ],
   },
@@ -161,12 +161,12 @@ export const CORVETTE_BLUEPRINT_MODULES: BlueprintModuleMapping[] = [
     colorClass: 'text-teal-300 border-teal-500/50',
     pinBgClass: 'bg-teal-500 border-teal-100',
     description:
-      'Twin pressurized 18,000 kg reaction-mass cylinders positioned aft of the reactor; burning propellant shifts live CoM forward.',
+      'Twin pressurized 18,000 kg reaction-mass cylinders positioned aft of the orange bulkhead seam between the outriggers.',
     gummiStarfieldRole: '1x1 Cryo Propellant Bay (Dynamic Mass m(t))',
     pins: [
-      { view: 'Top', xPct: 35.0, yPct: 31.0 },
-      { view: 'Side', xPct: 35.0, yPct: 72.8 },
-      { view: 'Isometric', xPct: 81.2, yPct: 21.5 },
+      { view: 'Top', xPct: 38.6, yPct: 31.0 },
+      { view: 'Side', xPct: 38.6, yPct: 63.6 },
+      { view: 'Isometric', xPct: 81.8, yPct: 21.0 },
     ],
   },
   {
@@ -231,7 +231,7 @@ export const CORVETTE_BLUEPRINT_MODULES: BlueprintModuleMapping[] = [
     colorClass: 'text-orange-300 border-orange-500/50',
     pinBgClass: 'bg-orange-500 border-orange-100',
     description:
-      'Stepped 3-ring magnetic fusion burner bell generating 4.2 MN overburn thrust [W / Shift], framed by 4 angled radiator strakes.',
+      'Stepped 3-ring magnetic fusion burner bell governed at 0.5–2.0 G sustained [W] (4 s spool) and 5.0 G overburn [Shift] (3.17 MN at full mass), framed by 4 angled radiator strakes.',
     gummiStarfieldRole: 'Stern Main Burner Socket + 4x Diagonal Radiator Strakes',
     pins: [
       { view: 'Top', xPct: 47.4, yPct: 31.0 },

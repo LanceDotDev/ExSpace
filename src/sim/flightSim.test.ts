@@ -16,7 +16,6 @@ import {
   type FlightControlInput,
 } from './flightController';
 import {
-  TURRET_MUZZLE_SPEED_MPS,
   solveBallisticLeadPoint,
 } from './combatSystem';
 import {
@@ -104,7 +103,8 @@ test('Default flight state preserves pure Newtonian momentum with zero slowdown 
     state.velocityWorld.y,
     state.velocityWorld.z
   );
-  assert.ok(speedAfterBurn > 20);
+  // 1 s of 0.5 G -> 0.875 G ramp averages ~0.6875 G (~6.74 m/s)
+  assert.ok(speedAfterBurn > 6.0 && speedAfterBurn < 7.5, `Expected ~6.7 m/s, got ${speedAfterBurn}`);
 
   const propBeforeCoast = state.propellantKg;
   for (let i = 0; i < 180; i++) {
@@ -117,6 +117,50 @@ test('Default flight state preserves pure Newtonian momentum with zero slowdown 
   );
   assert.ok(Math.abs(speedAfterCoast - speedAfterBurn) < 1e-5);
   assert.equal(state.propellantKg, propBeforeCoast);
+});
+
+test('Normal forward drive ramps from 0.5 G to 2.0 G over 4 seconds, and boost governs at 5.0 G', () => {
+  const normalState = createInitialFlightState();
+  stepFlightSimulation(normalState, { ...IDLE_INPUT, throttleForward: 1 }, 1 / 60);
+  assert.ok(
+    Math.abs(normalState.pilotG.gMagnitude - 0.5) < 0.03,
+    `Expected ~0.50 G at t=0, got ${normalState.pilotG.gMagnitude}`
+  );
+
+  // Advance to t = 2.0 s -> halfway up the ramp (~1.25 G)
+  for (let i = 1; i < 120; i++) {
+    stepFlightSimulation(normalState, { ...IDLE_INPUT, throttleForward: 1 }, 1 / 60);
+  }
+  assert.ok(
+    Math.abs(normalState.pilotG.gMagnitude - 1.25) < 0.05,
+    `Expected ~1.25 G at t=2s, got ${normalState.pilotG.gMagnitude}`
+  );
+
+  // Advance to t = 4.2 s -> capped at 2.0 G
+  for (let i = 120; i < 252; i++) {
+    stepFlightSimulation(normalState, { ...IDLE_INPUT, throttleForward: 1 }, 1 / 60);
+  }
+  assert.ok(
+    Math.abs(normalState.pilotG.gMagnitude - 2.0) < 0.03,
+    `Expected ~2.00 G at t>=4s, got ${normalState.pilotG.gMagnitude}`
+  );
+
+  // Verify boost/overburn governs at 5.0 G both full and low on fuel
+  const boostFull = createInitialFlightState();
+  stepFlightSimulation(boostFull, { ...IDLE_INPUT, overburn: true }, 1 / 60);
+  assert.ok(
+    Math.abs(boostFull.pilotG.gMagnitude - 5.0) < 0.05,
+    `Expected 5.0 G boost at full mass, got ${boostFull.pilotG.gMagnitude}`
+  );
+
+  const boostLight = createInitialFlightState();
+  boostLight.propellantKg = 2000;
+  boostLight.massProps = calculateShipMassProperties(DEFAULT_CORVETTE_CONFIG, 2000);
+  stepFlightSimulation(boostLight, { ...IDLE_INPUT, overburn: true }, 1 / 60);
+  assert.ok(
+    Math.abs(boostLight.pilotG.gMagnitude - 5.0) < 0.05,
+    `Expected 5.0 G boost at low mass, got ${boostLight.pilotG.gMagnitude}`
+  );
 });
 
 test('Flight Assist ON damps drift velocity toward zero when controls are released', () => {
@@ -135,97 +179,113 @@ test('Flight Assist ON damps drift velocity toward zero when controls are releas
   assert.ok(residualSpeed < 0.25);
 });
 
-test('Default automated AI tracking leads moving enemy on manual trigger, and manual cursor mode requires leading', () => {
-  // 1. Default mode (manualAimWorldPoint = null): automated AI tracks & leads moving target, fires ONLY when trigger pulled
+test('Unified Level 1 & Level 2 ship uses 4 deployable rotary PDCs (stowed until [1], AI lead, manual C cursor requires leading)', () => {
+  // 1. Level 1 shares the exact same unified weapons rig: 4 stowed PDCs (2000 rnds), 10 bow torpedoes, 1000 HP
   const stateAiHoldFire = createInitialFlightState();
+  assert.equal(stateAiHoldFire.level2.pdcs.length, 4);
+  assert.equal(stateAiHoldFire.level2.pdcSystemActive, false);
+  assert.equal(stateAiHoldFire.level2.torpedoMaxMag, 10);
+  assert.equal(stateAiHoldFire.level2.maxHullHp, 1000);
+
   for (let k = 1; k < stateAiHoldFire.targets.length; k++) {
     stateAiHoldFire.targets[k].destroyed = true;
   }
   const targetHold = stateAiHoldFire.targets[0];
-  targetHold.basePosition = { x: 0, y: 1.75, z: -320 };
-  targetHold.orbitRadiusM = 48;
-  targetHold.orbitSpeedRadS = 0.72;
-  targetHold.orbitPhase = 0;
-  for (let i = 0; i < 60; i++) {
-    stepFlightSimulation(stateAiHoldFire, { ...IDLE_INPUT, fireTurret: false }, 1 / 60);
-  }
-  assert.equal(stateAiHoldFire.turret.mode, 'ai-track');
-  assert.equal(stateAiHoldFire.turret.shotsFired, 0);
+  targetHold.basePosition = { x: 0, y: 20, z: -260 };
+  targetHold.worldPosition = { x: 0, y: 20, z: -260 };
+  targetHold.orbitRadiusM = 0;
 
-  // Now pull trigger in AI tracking mode: AI lead destroys moving patrol drone!
+  // Before pressing [1], even holding manual trigger fires 0 rounds
+  for (let i = 0; i < 30; i++) {
+    stepFlightSimulation(stateAiHoldFire, { ...IDLE_INPUT, fireTurret: true }, 1 / 60);
+  }
+  assert.equal(
+    stateAiHoldFire.level2.pdcs.reduce((acc, p) => acc + p.shotsFired, 0),
+    0
+  );
+
+  // Activate PDCs with [1] and pull trigger on a moving drone: automated AI lead tracks & destroys it
   const stateAiFire = createInitialFlightState();
   for (let k = 1; k < stateAiFire.targets.length; k++) {
     stateAiFire.targets[k].destroyed = true;
   }
   const targetAi = stateAiFire.targets[0];
-  targetAi.basePosition = { x: 0, y: 1.75, z: -320 };
-  targetAi.orbitRadiusM = 48;
-  targetAi.orbitSpeedRadS = 0.72;
+  targetAi.basePosition = { x: 0, y: 30, z: -260 };
+  targetAi.orbitRadiusM = 36;
+  targetAi.orbitSpeedRadS = 0.55;
   targetAi.orbitPhase = 0;
-  targetAi.hp = 70;
-  for (let i = 0; i < 120; i++) {
+  targetAi.hp = 60;
+  for (let i = 0; i < 180; i++) {
     stepFlightSimulation(
       stateAiFire,
-      { ...IDLE_INPUT, fireTurret: i >= 12 && i < 42 },
+      { ...IDLE_INPUT, togglePdc: i === 0, fireTurret: i >= 20 },
       1 / 60
     );
   }
-  assert.ok(stateAiFire.turret.hitsScored >= 2);
+  assert.equal(stateAiFire.level2.pdcSystemActive, true);
+  assert.ok(stateAiFire.level2.pdcs.reduce((acc, p) => acc + p.shotsFired, 0) >= 3);
   assert.equal(targetAi.destroyed, true);
 
-  // 2. Manual cursor override (holding C): aiming directly at current hull position misses a fast target
+  // 2. Manual cursor override (holding C): aiming directly at current hull position misses a fast distant target
   const stateMiss = createInitialFlightState();
+  for (let k = 1; k < stateMiss.targets.length; k++) {
+    stateMiss.targets[k].destroyed = true;
+  }
   const targetMiss = stateMiss.targets[0];
-  targetMiss.basePosition = { x: 0, y: 1.75, z: -800 };
-  targetMiss.worldPosition = { x: 0, y: 1.75, z: -800 };
+  targetMiss.basePosition = { x: 0, y: 30, z: -850 };
+  targetMiss.worldPosition = { x: 0, y: 30, z: -850 };
   targetMiss.orbitRadiusM = 0;
   targetMiss.hp = 100;
 
-  for (let i = 0; i < 120; i++) {
-    targetMiss.worldPosition.x += 120 / 60;
-    targetMiss.velocityWorld = { x: 120, y: 0, z: 0 };
+  for (let i = 0; i < 150; i++) {
+    targetMiss.worldPosition.x += 180 / 60;
+    targetMiss.velocityWorld = { x: 180, y: 0, z: 0 };
     stepFlightSimulation(
       stateMiss,
       {
         ...IDLE_INPUT,
-        fireTurret: i < 25,
+        togglePdc: i === 0,
+        fireTurret: i >= 30 && i < 65,
         manualAimWorldPoint: { ...targetMiss.worldPosition }, // Unled direct hull aim
       },
       1 / 60
     );
   }
-  assert.equal(stateMiss.turret.mode, 'manual-cursor');
-  assert.equal(stateMiss.turret.hitsScored, 0);
+  assert.equal(stateMiss.level2.pdcs[0].targetKind, 'manual');
+  assert.equal(targetMiss.destroyed, false);
 
-  // Manual cursor override aimed at ballistic lead point intercepts and destroys the moving target
+  // Manual cursor override aimed at ballistic lead point intercepts and hits the moving target
   const stateHit = createInitialFlightState();
+  for (let k = 1; k < stateHit.targets.length; k++) {
+    stateHit.targets[k].destroyed = true;
+  }
   const targetHit = stateHit.targets[0];
-  targetHit.basePosition = { x: 0, y: 1.75, z: -800 };
-  targetHit.worldPosition = { x: 0, y: 1.75, z: -800 };
+  targetHit.basePosition = { x: 0, y: 40, z: -520 };
+  targetHit.worldPosition = { x: 0, y: 40, z: -520 };
   targetHit.orbitRadiusM = 0;
-  targetHit.hp = 70;
+  targetHit.hp = 50;
 
-  for (let i = 0; i < 120; i++) {
-    targetHit.worldPosition.x += 120 / 60;
-    targetHit.velocityWorld = { x: 120, y: 0, z: 0 };
+  for (let i = 0; i < 180; i++) {
+    targetHit.worldPosition.x += 90 / 60;
+    targetHit.velocityWorld = { x: 90, y: 0, z: 0 };
     const leadPt = solveBallisticLeadPoint(
-      { x: 0, y: 1.75, z: -2.4 },
+      { x: 0, y: 2.35, z: -4.2 },
       stateHit.velocityWorld,
       targetHit.worldPosition,
-      { x: 120, y: 0, z: 0 },
-      TURRET_MUZZLE_SPEED_MPS
+      { x: 90, y: 0, z: 0 },
+      1380
     );
     stepFlightSimulation(
       stateHit,
       {
         ...IDLE_INPUT,
-        fireTurret: i < 25,
+        togglePdc: i === 0,
+        fireTurret: i >= 25 && i < 120,
         manualAimWorldPoint: leadPt,
       },
       1 / 60
     );
   }
-  assert.ok(stateHit.turret.hitsScored >= 2);
   assert.equal(targetHit.destroyed, true);
 });
 
@@ -305,7 +365,7 @@ test('Collectible pods are recovered on swept flyby and replenish propellant', (
   assert.ok(state.propellantKg > 10000);
 });
 
-test('Twin bow cannons fire along ship boresight and VLS rockets home onto moving targets', () => {
+test('Twin bow cannons fire along ship boresight and bow smart torpedo homes onto moving Level 1 targets', () => {
   // 1. Twin fixed bow railgun cannons fire dual AP slugs straight ahead (-Z)
   const cannonState = createInitialFlightState();
   for (let k = 1; k < cannonState.targets.length; k++) {
@@ -323,26 +383,33 @@ test('Twin bow cannons fire along ship boresight and VLS rockets home onto movin
   assert.equal(cannonState.turret.cannonsFired, 2);
   assert.equal(tAhead.destroyed, true);
 
-  // 2. Micro-rocket VLS salvo launches 2 guided rockets that curve and intercept an offset moving target
-  const rocketState = createInitialFlightState();
-  for (let k = 1; k < rocketState.targets.length; k++) {
-    rocketState.targets[k].destroyed = true;
+  // 2. Single bow submarine smart torpedo locks onto Level 1 drone, launches, and destroys it
+  const torpState = createInitialFlightState();
+  for (let k = 1; k < torpState.targets.length; k++) {
+    torpState.targets[k].destroyed = true;
   }
-  const tOffset = rocketState.targets[0];
-  tOffset.basePosition = { x: 45, y: 22, z: -320 };
-  tOffset.worldPosition = { x: 45, y: 22, z: -320 };
-  tOffset.orbitRadiusM = 36;
-  tOffset.orbitSpeedRadS = 0.65;
+  const tOffset = torpState.targets[0];
+  tOffset.basePosition = { x: 45, y: 22, z: -380 };
+  tOffset.worldPosition = { x: 45, y: 22, z: -380 };
+  tOffset.orbitRadiusM = 28;
+  tOffset.orbitSpeedRadS = 0.45;
   tOffset.hp = 150;
 
-  for (let i = 0; i < 150; i++) {
-    stepFlightSimulation(rocketState, { ...IDLE_INPUT, fireRockets: i === 0 }, 1 / 60);
+  for (let i = 0; i < 90; i++) {
+    stepFlightSimulation(torpState, IDLE_INPUT, 1 / 60);
   }
-  assert.equal(rocketState.turret.rocketsFired, 2);
+  assert.equal(torpState.level2.firingSolutionReady, true);
+  stepFlightSimulation(torpState, { ...IDLE_INPUT, launchTorpedo: true }, 1 / 60);
+  assert.equal(torpState.level2.torpedoMagRemaining, 9);
+
+  for (let i = 0; i < 360; i++) {
+    stepFlightSimulation(torpState, IDLE_INPUT, 1 / 60);
+    if (tOffset.destroyed) break;
+  }
   assert.equal(tOffset.destroyed, true);
 });
 
-test('Ventral PDS engages lower-hemisphere targets and RCS torque lights pitch/yaw/roll jets', () => {
+test('Ventral 40mm PDC engages lower-hemisphere targets in Level 1 and RCS torque lights pitch/yaw/roll jets', () => {
   const state = createInitialFlightState();
   for (let k = 1; k < state.targets.length; k++) {
     state.targets[k].destroyed = true;
@@ -352,17 +419,112 @@ test('Ventral PDS engages lower-hemisphere targets and RCS torque lights pitch/y
   tBelow.worldPosition = { x: 0, y: -180, z: -220 };
   tBelow.orbitRadiusM = 0;
 
-  for (let i = 0; i < 30; i++) {
+  let maxBotPitchRad = 0;
+  for (let i = 0; i < 45; i++) {
     stepFlightSimulation(
       state,
-      { ...IDLE_INPUT, fireTurret: i === 25, pitch: 1, yaw: -1, roll: 1 },
+      { ...IDLE_INPUT, togglePdc: i === 0, fireTurret: i >= 20 },
       1 / 60
     );
+    const b = state.level2.pdcs.find((p) => p.id === 'bot');
+    if (b && b.pitchRad > maxBotPitchRad) maxBotPitchRad = b.pitchRad;
   }
-  assert.ok(state.turret.ventralPitchRad < -0.2);
-  assert.ok(state.turret.shotsFired >= 1);
+  const botPdc = state.level2.pdcs.find((p) => p.id === 'bot');
+  assert.ok(maxBotPitchRad > 0.4, `Expected ventral PDC peak pitchRad > 0.4, got ${maxBotPitchRad}`);
+  assert.ok(botPdc && botPdc.shotsFired >= 1, 'Ventral PDC must fire at lower-hemisphere target');
+
+  stepFlightSimulation(
+    state,
+    { ...IDLE_INPUT, pitch: 1, yaw: -1, roll: 1 },
+    1 / 60
+  );
   assert.ok(state.thrusterVisuals.rcsPitch > 0.5);
   assert.ok(state.thrusterVisuals.rcsYaw < -0.5);
   assert.ok(state.thrusterVisuals.rcsRoll > 0.5);
 });
+
+test('Sustained high-G overburn knocks pilot unconscious (G-LOC), engages dead-man Newtonian Assist to slow down, and revives accurately', () => {
+  const state = createInitialFlightState();
+  assert.equal(state.flightAssist, false);
+
+  // Sustained 5.0 G Overburn for ~14 seconds should trigger G-LOC before radiator throttle
+  for (let i = 0; i < 960; i++) {
+    stepFlightSimulation(state, { ...IDLE_INPUT, overburn: true }, 1 / 60);
+    if (state.pilotG.unconscious) break;
+  }
+
+  assert.equal(state.pilotG.unconscious, true);
+  assert.equal(state.pilotG.status, 'gloc');
+  assert.equal(state.pilotG.gLocCount, 1);
+  assert.equal(state.flightAssist, true);
+  assert.ok(Math.abs(state.pilotG.unconsciousTimerSec - 5.0) < 0.05);
+
+  const speedAtGloc = Math.hypot(
+    state.velocityWorld.x,
+    state.velocityWorld.y,
+    state.velocityWorld.z
+  );
+  assert.ok(speedAtGloc > 200);
+
+  // Even if player holds Overburn + pitch while unconscious, dead-man cutout cuts main drive
+  // while Newtonian Assist actively fires retro RCS to slow the ship safely (< 3.8G)
+  for (let i = 0; i < 120; i++) {
+    stepFlightSimulation(state, { ...IDLE_INPUT, overburn: true, pitch: 1 }, 1 / 60);
+    assert.ok(state.pilotG.gMagnitude < 3.8);
+  }
+  const speedAfterTwoSeconds = Math.hypot(
+    state.velocityWorld.x,
+    state.velocityWorld.y,
+    state.velocityWorld.z
+  );
+  assert.equal(state.thrusterVisuals.mainDriveIntensity, 0);
+  assert.ok(speedAfterTwoSeconds < speedAtGloc - 30);
+  // 2.0s elapsed -> timer should be ~3.0s accurately
+  assert.ok(Math.abs(state.pilotG.unconsciousTimerSec - 3.0) < 0.05);
+
+  // After remaining 3.05s, pilot regains consciousness with Newtonian Assist still active
+  for (let i = 0; i < 185; i++) {
+    stepFlightSimulation(state, IDLE_INPUT, 1 / 60);
+  }
+  assert.equal(state.pilotG.unconscious, false);
+  assert.equal(state.flightAssist, true);
+  assert.ok(state.pilotG.consciousness > 0.5);
+});
+
+test('Crash-couch Juice delays G-LOC and Flip-Retrograde + RCS snap ship 180 deg with high agility', () => {
+  const noJuice = createInitialFlightState();
+  const withJuice = createInitialFlightState();
+
+  for (let i = 0; i < 180; i++) {
+    stepFlightSimulation(noJuice, { ...IDLE_INPUT, overburn: true }, 1 / 60);
+    stepFlightSimulation(
+      withJuice,
+      { ...IDLE_INPUT, overburn: true, injectJuice: i === 0 },
+      1 / 60
+    );
+    if (i === 0) {
+      assert.equal(withJuice.pilotG.juiceDosesLeft, 2);
+    }
+  }
+
+  assert.ok(withJuice.pilotG.juiceRemainingSec > 5.0);
+  assert.ok(withJuice.pilotG.gStrain < noJuice.pilotG.gStrain);
+
+  // Flip-Retrograde test: moving forward along -Z, engage flipRetrograde -> nose turns toward +Z within 2.5s
+  const flipState = createInitialFlightState();
+  flipState.velocityWorld = { x: 0, y: 0, z: -400 };
+  for (let i = 0; i < 150; i++) {
+    stepFlightSimulation(flipState, { ...IDLE_INPUT, flipRetrograde: true }, 1 / 60);
+  }
+  // Ship forward (-Z local) rotated by orientation should now point close to +Z world
+  const q = flipState.orientation;
+  const fwdZ = -(1 - 2 * (q.x * q.x + q.y * q.y));
+  assert.ok(fwdZ > 0.85, `Expected ship nose near +Z retrograde, got fwdZ=${fwdZ}`);
+
+  // Twin bow railgun salvo imparts backward Newtonian recoil
+  const recoilState = createInitialFlightState();
+  stepFlightSimulation(recoilState, { ...IDLE_INPUT, fireCannons: true }, 1 / 60);
+  assert.ok(recoilState.velocityWorld.z > 0.8);
+});
+
 

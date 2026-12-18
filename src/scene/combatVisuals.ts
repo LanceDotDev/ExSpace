@@ -22,6 +22,8 @@ export interface CombatVisualsRig {
   dispose: () => void;
 }
 
+const TARGET_POOL_SIZE = 6;
+const COLLECTIBLE_POOL_SIZE = 6;
 const SPARK_POOL_SIZE = 96;
 
 interface SparkParticle {
@@ -35,7 +37,8 @@ interface SparkParticle {
 
 const _dummy = new THREE.Object3D();
 const _dir = new THREE.Vector3();
-const _up = new THREE.Vector3(0, 1, 0);
+// Geometry for bolts/cannons/rockets is rotated so +Z points downrange
+const _boltForwardAxis = new THREE.Vector3(0, 0, 1);
 
 /**
  * Renders composite armored target drones, pooled hypervelocity PDS tracers,
@@ -90,7 +93,7 @@ export function createCombatVisuals(scene: THREE.Scene): CombatVisualsRig {
     hullMat: THREE.MeshStandardMaterial;
   }> = [];
 
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < TARGET_POOL_SIZE; i++) {
     const root = new THREE.Group();
     const hullMat = hullMatBase.clone();
     disposables.push(hullMat);
@@ -102,6 +105,7 @@ export function createCombatVisuals(scene: THREE.Scene): CombatVisualsRig {
     const finB = new THREE.Mesh(droneFinGeo, hullMat);
     finB.rotation.z = Math.PI / 2;
 
+    root.visible = false;
     root.add(hull, ring, core, finA, finB);
     targetsGroup.add(root);
     droneVisuals.push({ root, hull, ring, core, hullMat });
@@ -125,10 +129,11 @@ export function createCombatVisuals(scene: THREE.Scene): CombatVisualsRig {
   disposables.push(collectibleGeo, collectibleRingGeo, collectibleCoreMat, collectibleRingMat);
 
   const collectibleVisuals: Array<{ root: THREE.Group; ring: THREE.Mesh }> = [];
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < COLLECTIBLE_POOL_SIZE; i++) {
     const root = new THREE.Group();
     const core = new THREE.Mesh(collectibleGeo, collectibleCoreMat);
     const ring = new THREE.Mesh(collectibleRingGeo, collectibleRingMat);
+    root.visible = false;
     root.add(core, ring);
     scene.add(root);
     collectibleVisuals.push({ root, ring });
@@ -196,7 +201,9 @@ export function createCombatVisuals(scene: THREE.Scene): CombatVisualsRig {
       const s = sparks[sparkCursor];
       sparkCursor = (sparkCursor + 1) % SPARK_POOL_SIZE;
       s.active = true;
-      s.worldPos = { ...worldPos };
+      s.worldPos.x = worldPos.x;
+      s.worldPos.y = worldPos.y;
+      s.worldPos.z = worldPos.z;
       const theta = (i / count) * Math.PI * 2 + Math.random() * 0.6;
       const phi = Math.acos(2 * Math.random() - 1);
       const speed = (isKill ? 38 : 22) * (0.5 + Math.random() * 0.9);
@@ -224,13 +231,12 @@ export function createCombatVisuals(scene: THREE.Scene): CombatVisualsRig {
       spawnHitBurst(combatEvt.hitPositionWorld, combatEvt.targetDestroyed);
     }
 
-    // Update target drones
-    for (let i = 0; i < targets.length; i++) {
-      const t = targets[i];
+    // Update target drones (hide any unused pool slots so empty arrays never leave meshes at origin)
+    for (let i = 0; i < TARGET_POOL_SIZE; i++) {
       const vis = droneVisuals[i];
       if (!vis) continue;
-
-      if (t.destroyed && t.koTimerSec <= 0) {
+      const t = targets[i];
+      if (!t || (t.destroyed && t.koTimerSec <= 0)) {
         vis.root.visible = false;
         continue;
       }
@@ -257,13 +263,12 @@ export function createCombatVisuals(scene: THREE.Scene): CombatVisualsRig {
       vis.hull.material = t.hitFlashTimerSec > 0 ? flashMat : vis.hullMat;
     }
 
-    // Update Collectible Salvage / Propellant Pods
-    for (let i = 0; i < collectibles.length; i++) {
-      const pod = collectibles[i];
+    // Update Collectible Salvage / Propellant Pods (hide unused pool slots)
+    for (let i = 0; i < COLLECTIBLE_POOL_SIZE; i++) {
       const vis = collectibleVisuals[i];
       if (!vis) continue;
-
-      if (pod.collected && pod.pickupBurstTimerSec <= 0) {
+      const pod = collectibles[i];
+      if (!pod || (pod.collected && pod.pickupBurstTimerSec <= 0)) {
         vis.root.visible = false;
         continue;
       }
@@ -303,7 +308,7 @@ export function createCombatVisuals(scene: THREE.Scene): CombatVisualsRig {
       _dir.set(p.velocityWorld.x, p.velocityWorld.y, p.velocityWorld.z);
       if (_dir.lengthSq() > 1e-4) {
         _dir.normalize();
-        _dummy.quaternion.setFromUnitVectors(_up.set(0, 0, 1), _dir);
+        _dummy.quaternion.setFromUnitVectors(_boltForwardAxis, _dir);
       }
       _dummy.scale.set(1, 1, 1);
       _dummy.updateMatrix();

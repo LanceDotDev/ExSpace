@@ -64,7 +64,7 @@ namespace OrbitalSim.UI.FlightHUD
         private void RefreshTelemetryDisplay()
         {
             _sb.Clear();
-            _sb.AppendLine("<b>AEGIS ORBITAL — LEVEL 1 SANDBOX</b>");
+            _sb.AppendLine("<b>EXSPACE — LEVEL 1 SANDBOX</b>");
 
             AppendFlightMetrics();
             AppendGForceMetrics();

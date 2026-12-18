@@ -33,10 +33,10 @@ namespace OrbitalSim.GameAI.WeaponsTracking
 
         [Header("Weapon Specs")]
         [SerializeField] private bool forceManualCursorAim = false;
-        [SerializeField] private float muzzleSpeedMps = 780f;
-        [SerializeField] private float roundsPerSecond = 7f;
+        [SerializeField] private float muzzleSpeedMps = 1150f;
+        [SerializeField] private float roundsPerSecond = 8.33f;
         [SerializeField] private float damagePerRound = 35f;
-        [SerializeField] private float baseSlewDegPerSec = 220f;
+        [SerializeField] private float baseSlewDegPerSec = 309f;
         [SerializeField] private float ratedSafeG = 4.5f;
 
         private InputAction _fireAction;

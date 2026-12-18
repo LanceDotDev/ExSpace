@@ -4,8 +4,6 @@ import {
   Vec3,
   clamp,
   inverseRotateVec3ByQuat,
-  lengthVec3,
-  subVec3,
 } from './mathTypes';
 
 export interface EdgeClampedScreenPoint {
@@ -95,7 +93,7 @@ export function projectDirectionEdgeClamped(
   };
 }
 
-export type RadarBlipKind = 'enemy' | 'collectible' | 'gate';
+export type RadarBlipKind = 'enemy' | 'collectible' | 'gate' | 'missile' | 'obstacle';
 
 export interface RadarBlip {
   id: string;
@@ -119,6 +117,7 @@ export interface RadarInputEntity {
 
 /**
  * Transforms world entities into ship-relative 2D+elevation radar blips clamped to the scope ring.
+ * Uses inline scalar conjugate-quaternion rotation to avoid allocating temporary vectors per contact.
  */
 export function computeRadarBlips(
   shipTruePos: DoubleVector3,
@@ -127,22 +126,38 @@ export function computeRadarBlips(
   radarRangeMeters = 2500
 ): RadarBlip[] {
   const safeRange = Math.max(100, radarRangeMeters);
+  const invRange = 1 / safeRange;
+  const invElevRange = 1 / (safeRange * 0.45);
+  const ux = -shipOrientation.x;
+  const uy = -shipOrientation.y;
+  const uz = -shipOrientation.z;
+  const s = shipOrientation.w;
+
   const blips: RadarBlip[] = [];
+  for (let i = 0; i < entities.length; i++) {
+    const ent = entities[i];
+    const vx = ent.worldPosition.x - shipTruePos.x;
+    const vy = ent.worldPosition.y - shipTruePos.y;
+    const vz = ent.worldPosition.z - shipTruePos.z;
+    const dist = Math.sqrt(vx * vx + vy * vy + vz * vz);
 
-  for (const ent of entities) {
-    const relWorld = subVec3(ent.worldPosition, shipTruePos);
-    const dist = lengthVec3(relWorld);
-    const relLocal = inverseRotateVec3ByQuat(relWorld, shipOrientation);
+    // Inline conjugate quaternion rotation into ship-local frame (+X right, +Y up, -Z forward)
+    const uvx = uy * vz - uz * vy;
+    const uvy = uz * vx - ux * vz;
+    const uvz = ux * vy - uy * vx;
+    const localX = vx + 2 * (s * uvx + (uy * uvz - uz * uvy));
+    const localY = vy + 2 * (s * uvy + (uz * uvx - ux * uvz));
+    const localZ = vz + 2 * (s * uvz + (ux * uvy - uy * uvx));
 
-    // Ship-local frame: +X right, +Y dorsal up, -Z forward
-    let rx = relLocal.x / safeRange;
-    let ry = -relLocal.z / safeRange; // Forward (-Z) points UP (+ry) on minimap
-    const planarLen = Math.hypot(rx, ry);
+    let rx = localX * invRange;
+    let ry = -localZ * invRange; // Forward (-Z) points UP (+ry) on minimap
+    const planarLen = Math.sqrt(rx * rx + ry * ry);
     const outOfRange = dist > safeRange || planarLen > 1;
 
     if (planarLen > 1) {
-      rx /= planarLen;
-      ry /= planarLen;
+      const invPlanar = 1 / planarLen;
+      rx *= invPlanar;
+      ry *= invPlanar;
     }
 
     blips.push({
@@ -150,7 +165,7 @@ export function computeRadarBlips(
       kind: ent.kind,
       nx: rx,
       ny: ry,
-      elevation: clamp(relLocal.y / (safeRange * 0.45), -1, 1),
+      elevation: clamp(localY * invElevRange, -1, 1),
       distanceM: dist,
       outOfRange,
       locked: Boolean(ent.locked),

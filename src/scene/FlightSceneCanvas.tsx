@@ -16,12 +16,15 @@ import { createProceduralTextures } from './proceduralTextures';
 import { createCorvetteRig } from './corvetteMesh';
 import { createSpaceEnvironment } from './spaceEnvironment';
 import { createCombatVisuals } from './combatVisuals';
+import { createLevel2Visuals } from './level2Visuals';
+import { createStationVisuals } from './stationVisuals';
 import { FlightAudioEngine } from './flightAudio';
 import {
   TURRET_MUZZLE_SPEED_MPS,
-  getNearestActiveTarget,
   solveBallisticLeadPoint,
 } from '../sim/combatSystem';
+import type { LevelId } from '../sim/level2System';
+import type { AlertHudSnapshot, PdcHudSnapshot } from '../components/RedAlertAndWeaponsUI';
 import {
   RadarBlip,
   RadarInputEntity,
@@ -46,6 +49,15 @@ export interface HudTelemetrySnapshot {
   gVec: { x: number; y: number; z: number };
   peakG: number;
   gStrain: number;
+  consciousnessPct: number;
+  pilotUnconscious: boolean;
+  unconsciousTimerSec: number;
+  juiceRemainingSec: number;
+  juiceDosesLeft: number;
+  gLocCount: number;
+  hullHeatPct: number;
+  thermalThrottled: boolean;
+  flipRetroActive: boolean;
   gStatus: 'nominal' | 'strain' | 'critical' | 'gloc';
   flightAssist: boolean;
   xrayMode: boolean;
@@ -75,14 +87,39 @@ export interface HudTelemetrySnapshot {
   turretMode: 'ai-track' | 'manual-cursor';
   elapsedSeconds: number;
   courseClearTimeSec: number | null;
+  levelId: LevelId;
+  level2: {
+    hullHp: number;
+    maxHullHp: number;
+    playerDestroyed: boolean;
+    torpedoMagRemaining: number;
+    torpedoMaxMag: number;
+    torpedoTubeReloadPct: number;
+    lockProgress01: number;
+    firingSolutionReady: boolean;
+    unlinkedTorpedoes: number;
+    pdcSystemActive: boolean;
+    missilesIntercepted: number;
+    hazardsDestroyed: number;
+    enemiesDestroyed: number;
+    lastEventLabel: string;
+    lastEventActive: boolean;
+    alert: AlertHudSnapshot;
+    pdcs: PdcHudSnapshot[];
+  } | null;
 }
 
 export interface FlightActionsHandle {
-  resetFlight: () => void;
+  resetFlight: (nextLevelId?: LevelId) => void;
   toggleFlightAssist: () => void;
   toggleXray: () => void;
   cycleCamera: () => void;
   toggleMute: () => void;
+  triggerJuice: () => void;
+  cycleTarget: () => void;
+  reloadPdc: () => void;
+  togglePdc: () => void;
+  setFlipRetroHeld: (held: boolean) => void;
   setBrakeHeld: (held: boolean) => void;
   setOverburnHeld: (held: boolean) => void;
   setFireHeld: (held: boolean) => void;
@@ -93,6 +130,7 @@ export interface FlightActionsHandle {
 
 interface FlightSceneCanvasProps {
   gameState: GameScreenState;
+  levelId: LevelId;
   onTelemetry: (snapshot: HudTelemetrySnapshot) => void;
   onCourseComplete: (snapshot: HudTelemetrySnapshot) => void;
   onPauseToggle: () => void;
@@ -108,11 +146,19 @@ const _camDesiredLook = new THREE.Vector3();
 const _camCurrentLook = new THREE.Vector3();
 const _shipWorldPos = new THREE.Vector3();
 const _shipQuat = new THREE.Quaternion();
+const _prevShipPos = new THREE.Vector3();
+const _prevShipQuat = new THREE.Quaternion();
+const _currShipPos = new THREE.Vector3();
+const _currShipQuat = new THREE.Quaternion();
 const _projVec = new THREE.Vector3();
 const _aimRayDir = new THREE.Vector3();
 const _freeLookDirLocal = new THREE.Vector3();
 const _freeLookDirWorld = new THREE.Vector3();
 const _shipUpWorld = new THREE.Vector3();
+const _projScreenOut = { x: 0, y: 0 };
+const _camQuatScratch = { x: 0, y: 0, z: 0, w: 1 };
+const _turretWorldScratch = { x: 0, y: 0, z: 0 };
+const _localForwardVec = { x: 0, y: 0, z: -1 };
 
 function detectSoftwareGl(): boolean {
   try {
@@ -131,6 +177,7 @@ function detectSoftwareGl(): boolean {
 
 export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
   gameState,
+  levelId,
   onTelemetry,
   onCourseComplete,
   onPauseToggle,
@@ -150,10 +197,14 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
   const targetMarkerRef = useRef<HTMLDivElement | null>(null);
   const targetInfoSpanRef = useRef<HTMLSpanElement | null>(null);
   const leadPipRef = useRef<HTMLDivElement | null>(null);
+  const pdcReticleRefs = useRef<Array<HTMLDivElement | null>>([null, null, null, null]);
+  const pdcReticleRingRefs = useRef<Array<SVGCircleElement | null>>([null, null, null, null]);
   const vignetteRef = useRef<HTMLDivElement | null>(null);
 
   const gameStateRef = useRef<GameScreenState>(gameState);
   gameStateRef.current = gameState;
+  const levelIdRef = useRef<LevelId>(levelId);
+  levelIdRef.current = levelId;
 
   const callbacksRef = useRef({ onTelemetry, onCourseComplete, onPauseToggle });
   callbacksRef.current = { onTelemetry, onCourseComplete, onPauseToggle };
@@ -221,6 +272,8 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
 
     const spaceEnv = createSpaceEnvironment(scene);
     const combatVisuals = createCombatVisuals(scene);
+    const level2Visuals = createLevel2Visuals(scene);
+    const stationVisuals = createStationVisuals(scene, maxAnisotropy);
     const audio = new FlightAudioEngine();
 
     if (!isSoftwareGl) {
@@ -228,7 +281,8 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
     }
 
     // Simulation state
-    let sim: FlightSimulationState = createInitialFlightState();
+    let sim: FlightSimulationState = createInitialFlightState(undefined, levelIdRef.current);
+    level2Visuals.setVisible(true);
     let cameraMode: CameraMode = 'chase';
     let inspectYaw = 0.65;
     let inspectPitch = 0.28;
@@ -241,6 +295,14 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
     let uiCannonsHeld = false;
     let uiRocketsHeld = false;
     let uiFreeLookHeld = false;
+    let uiFlipRetroHeld = false;
+    let flipRetroLatched = false;
+    let pendingJuiceRequest = false;
+    let pendingCycleTarget = false;
+    let pendingReloadPdc = false;
+    let pendingTorpedoLaunch = false;
+    let pendingTogglePdc = false;
+    let lastAlertBeepTime = 0;
     let mouseFireDown = false;
     let mouseCannonDown = false;
     let mouseRocketDown = false;
@@ -277,36 +339,109 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
 
     const buildSnapshot = (): HudTelemetrySnapshot => {
       const truePos = getTrueOrbitalPosition(sim.floatingOrigin);
-      const activeGate = getActiveGate(sim);
-      const clearedCount = sim.gates.filter((g) => g.cleared).length;
-      const targetsAlive = sim.targets.filter((t) => !t.destroyed).length;
-      const lockTarget = getNearestActiveTarget(truePos, sim.orientation, sim.targets);
+      const l2 = sim.level2;
+      const isLevel2 = sim.levelId === 2;
+      const activeGate = isLevel2 ? null : getActiveGate(sim);
+      const clearedCount = isLevel2 ? 0 : sim.gates.filter((g) => g.cleared).length;
+      const targetsAlive = l2.enemies.filter((e) => !e.destroyed).length;
 
       const radarEntities: RadarInputEntity[] = [];
-      for (const t of sim.targets) {
-        if (t.destroyed) continue;
+      for (const e of l2.enemies) {
+        if (e.destroyed) continue;
         radarEntities.push({
-          id: `enemy-${t.id}`,
+          id: `enemy-${e.id}`,
           kind: 'enemy',
-          worldPosition: t.worldPosition,
-          locked: lockTarget?.id === t.id,
+          worldPosition: e.worldPosition,
+          locked: l2.selectedEnemyId === e.id,
         });
       }
-      for (const pod of sim.collectibles) {
-        if (pod.collected) continue;
+      for (const torp of l2.torpedoes) {
+        if (!torp.active || torp.owner !== 'enemy') continue;
         radarEntities.push({
-          id: `pod-${pod.id}`,
-          kind: 'collectible',
-          worldPosition: pod.worldPosition,
+          id: `torp-${torp.id}`,
+          kind: 'missile',
+          worldPosition: torp.worldPosition,
         });
       }
-      if (activeGate) {
+      for (const obs of l2.obstacles) {
+        if (obs.destroyed || obs.kind === 'hazard') continue;
         radarEntities.push({
-          id: `gate-${activeGate.id}`,
-          kind: 'gate',
-          worldPosition: activeGate.worldPosition,
+          id: `obs-${obs.id}`,
+          kind: 'obstacle',
+          worldPosition: obs.worldPosition,
         });
       }
+      if (sim.station) {
+        radarEntities.push({
+          id: `station-${sim.station.id}`,
+          kind: 'obstacle',
+          worldPosition: sim.station.worldPosition,
+        });
+      }
+      if (!isLevel2) {
+        for (const pod of sim.collectibles) {
+          if (pod.collected) continue;
+          radarEntities.push({
+            id: `pod-${pod.id}`,
+            kind: 'collectible',
+            worldPosition: pod.worldPosition,
+          });
+        }
+        if (activeGate) {
+          radarEntities.push({
+            id: `gate-${activeGate.id}`,
+            kind: 'gate',
+            worldPosition: activeGate.worldPosition,
+          });
+        }
+      }
+
+      const l2Snapshot = {
+        hullHp: l2.hullHp,
+        maxHullHp: l2.maxHullHp,
+        playerDestroyed: l2.playerDestroyed,
+        torpedoMagRemaining: l2.torpedoMagRemaining,
+        torpedoMaxMag: l2.torpedoMaxMag,
+        torpedoTubeReloadPct:
+          l2.torpedoTubeReloadSec > 0
+            ? Math.round(
+                (1 - l2.torpedoTubeReloadSec / Math.max(0.1, l2.torpedoTubeReloadDurationSec)) *
+                  100
+              )
+            : 100,
+        lockProgress01: l2.lockProgress01,
+        firingSolutionReady: l2.firingSolutionReady,
+        unlinkedTorpedoes: l2.unlinkedPlayerTorpedoes,
+        pdcSystemActive: l2.pdcSystemActive,
+        missilesIntercepted: l2.missilesIntercepted,
+        hazardsDestroyed: l2.hazardsDestroyed,
+        enemiesDestroyed: l2.enemiesDestroyed,
+        lastEventLabel: l2.lastEventLabel,
+        lastEventActive: l2.lastEventTimerSec > 0,
+        alert: {
+          level: l2.alert.level,
+          lockingEnemyCount: l2.alert.lockingEnemyCount,
+          solvingEnemyCount: l2.alert.solvingEnemyCount,
+          incomingMissileCount: l2.alert.incomingMissileCount,
+          closestMissileDistM: l2.alert.closestMissileDistM,
+          closestMissileEtaSec: l2.alert.closestMissileEtaSec,
+          maxLockProgress01: l2.alert.maxLockProgress01,
+          maxSolutionProgress01: l2.alert.maxSolutionProgress01,
+        },
+        pdcs: l2.pdcs.map((p) => ({
+          id: p.id,
+          code: p.code,
+          status: p.status,
+          ammo: p.ammo,
+          maxAmmo: p.maxAmmo,
+          reloadPct:
+            p.reloadTimerSec > 0
+              ? Math.round((1 - p.reloadTimerSec / Math.max(0.1, p.reloadDurationSec)) * 100)
+              : 100,
+          deployProgress01: p.deployProgress01,
+          gSlewPct: Math.round(p.gSlewFactor01 * 100),
+        })),
+      };
 
       return {
         speedMps: lengthVec3(sim.velocityWorld),
@@ -325,6 +460,15 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         gVec: { ...sim.pilotG.gVector },
         peakG: sim.pilotG.peakG,
         gStrain: sim.pilotG.gStrain,
+        consciousnessPct: Math.round(sim.pilotG.consciousness * 100),
+        pilotUnconscious: sim.pilotG.unconscious,
+        unconsciousTimerSec: sim.pilotG.unconsciousTimerSec,
+        juiceRemainingSec: sim.pilotG.juiceRemainingSec,
+        juiceDosesLeft: sim.pilotG.juiceDosesLeft,
+        gLocCount: sim.pilotG.gLocCount,
+        hullHeatPct: Math.round(sim.hullHeat01 * 100),
+        thermalThrottled: sim.thermalThrottled,
+        flipRetroActive: flipRetroLatched || uiFlipRetroHeld || keysDown.has('KeyN'),
         gStatus: sim.pilotG.status,
         flightAssist: sim.flightAssist,
         xrayMode: sim.xrayMode,
@@ -334,33 +478,43 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         cameraMode,
         muted: audio.isMuted(),
         gatesCleared: clearedCount,
-        totalGates: sim.gates.length,
-        activeGateLabel: activeGate ? activeGate.label : 'All Gates Cleared',
+        totalGates: isLevel2 ? 0 : sim.gates.length,
+        activeGateLabel: isLevel2
+          ? l2.lastEventTimerSec > 0
+            ? l2.lastEventLabel
+            : 'Debris Field · Hostile Ambush'
+          : activeGate
+          ? activeGate.label
+          : 'All Gates Cleared',
         activeGateDistM: activeGate ? getGateDistanceMeters(sim, activeGate) : 0,
         targetsRemaining: targetsAlive,
-        totalTargets: sim.targets.length,
+        totalTargets: l2.enemies.length,
         collectiblesCollected: sim.collectiblesCollected,
-        totalCollectibles: sim.collectibles.length,
+        totalCollectibles: isLevel2 ? 0 : sim.collectibles.length,
         lastPickupLabel: sim.lastPickupLabel,
         lastPickupActive: sim.lastPickupTimerSec > 0,
         radarBlips: computeRadarBlips(truePos, sim.orientation, radarEntities, 2500),
-        shotsFired: sim.turret.shotsFired,
-        hitsScored: sim.turret.hitsScored,
-        lastHitLabel: sim.turret.lastHitLabel,
-        lastHitActive: sim.turret.lastHitTimerSec > 0,
+        shotsFired: l2.pdcs.reduce((acc, p) => acc + p.shotsFired, 0),
+        hitsScored: l2.enemiesDestroyed + l2.missilesIntercepted,
+        lastHitLabel: l2.lastEventLabel,
+        lastHitActive: l2.lastEventTimerSec > 0,
         fireActive: uiFireHeld || mouseFireDown || keysDown.has('KeyF'),
         cannonActive: uiCannonsHeld || mouseCannonDown || keysDown.has('KeyG'),
         rocketActive: uiRocketsHeld || mouseRocketDown || keysDown.has('KeyT'),
         freeLookAimActive: uiFreeLookHeld || keysDown.has('KeyC'),
-        turretMode: sim.turret.mode,
+        turretMode: uiFreeLookHeld || keysDown.has('KeyC') ? 'manual-cursor' : 'ai-track',
         elapsedSeconds: sim.elapsedSeconds,
         courseClearTimeSec: sim.courseClearTimeSec,
+        levelId: sim.levelId,
+        level2: l2Snapshot,
       };
     };
 
-    const resetFlight = () => {
+    const resetFlight = (nextLevelId?: LevelId) => {
+      const targetLevel = nextLevelId ?? levelIdRef.current;
       const prevXray = sim.xrayMode;
-      sim = createInitialFlightState();
+      sim = createInitialFlightState(undefined, targetLevel);
+      level2Visuals.setVisible(true);
       sim.xrayMode = prevXray;
       corvette.setXrayMode(prevXray);
       completedEmitted = false;
@@ -371,6 +525,16 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       uiCannonsHeld = false;
       uiRocketsHeld = false;
       uiFreeLookHeld = false;
+      uiFlipRetroHeld = false;
+      flipRetroLatched = false;
+      pendingJuiceRequest = false;
+      pendingCycleTarget = false;
+      pendingReloadPdc = false;
+      pendingTorpedoLaunch = false;
+      pendingTogglePdc = false;
+      _prevShipPos.set(0, 0, 0);
+      _prevShipQuat.identity();
+      lastAlertBeepTime = 0;
       mouseFireDown = false;
       mouseCannonDown = false;
       mouseRocketDown = false;
@@ -389,9 +553,21 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       callbacksRef.current.onTelemetry(buildSnapshot());
     };
 
+    const requestJuiceInjection = () => {
+      if (
+        !sim.pilotG.unconscious &&
+        sim.pilotG.juiceDosesLeft > 0 &&
+        sim.pilotG.juiceRemainingSec < 1.5
+      ) {
+        pendingJuiceRequest = true;
+        audio.playJuiceInject();
+      }
+    };
+
     actionsRef.current = {
       resetFlight,
       toggleFlightAssist: () => {
+        if (sim.pilotG.unconscious) return;
         sim.flightAssist = !sim.flightAssist;
         audio.playChime('toggle');
         callbacksRef.current.onTelemetry(buildSnapshot());
@@ -415,6 +591,19 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       toggleMute: () => {
         audio.setMuted(!audio.isMuted());
         callbacksRef.current.onTelemetry(buildSnapshot());
+      },
+      triggerJuice: requestJuiceInjection,
+      cycleTarget: () => {
+        pendingCycleTarget = true;
+      },
+      reloadPdc: () => {
+        pendingReloadPdc = true;
+      },
+      togglePdc: () => {
+        pendingTogglePdc = true;
+      },
+      setFlipRetroHeld: (held: boolean) => {
+        uiFlipRetroHeld = held;
       },
       setBrakeHeld: (held: boolean) => {
         uiBrakeHeld = held;
@@ -447,7 +636,7 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
 
       if (gameStateRef.current !== 'playing') return;
 
-      if (e.code === 'Space') e.preventDefault();
+      if (e.code === 'Space' || e.code === 'Tab') e.preventDefault();
       keysDown.add(e.code);
 
       if (!e.repeat) {
@@ -456,6 +645,15 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         else if (e.code === 'KeyV') actionsRef.current?.cycleCamera();
         else if (e.code === 'KeyM') actionsRef.current?.toggleMute();
         else if (e.code === 'KeyR') resetFlight();
+        else if (e.code === 'KeyJ') requestJuiceInjection();
+        else if (e.code === 'Tab') pendingCycleTarget = true;
+        else if (e.code === 'KeyL') pendingReloadPdc = true;
+        else if (e.code === 'KeyT') pendingTorpedoLaunch = true;
+        else if (e.code === 'Digit1') pendingTogglePdc = true;
+        else if (e.code === 'KeyN') {
+          flipRetroLatched = !flipRetroLatched;
+          audio.playChime('toggle');
+        }
       }
     };
 
@@ -471,6 +669,9 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       uiCannonsHeld = false;
       uiRocketsHeld = false;
       uiFreeLookHeld = false;
+      uiFlipRetroHeld = false;
+      flipRetroLatched = false;
+      pendingJuiceRequest = false;
       mouseFireDown = false;
       mouseCannonDown = false;
       mouseRocketDown = false;
@@ -610,6 +811,27 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       const keyYaw =
         (keysDown.has('ArrowLeft') ? 1 : 0) - (keysDown.has('ArrowRight') ? 1 : 0);
 
+      if (Math.abs(keyPitch) >= 0.05 || Math.abs(keyYaw) >= 0.05 || sim.pilotG.unconscious) {
+        flipRetroLatched = false;
+      }
+      if (flipRetroLatched) {
+        const spd = lengthVec3(sim.velocityWorld);
+        if (spd < 2.0) {
+          flipRetroLatched = false;
+        } else {
+          const fwd = rotateVec3ByQuat({ x: 0, y: 0, z: -1 }, sim.orientation);
+          const retroDot =
+            -(
+              fwd.x * sim.velocityWorld.x +
+              fwd.y * sim.velocityWorld.y +
+              fwd.z * sim.velocityWorld.z
+            ) / spd;
+          if (retroDot > 0.996 && lengthVec3(sim.angularVelocityLocal) < 0.06) {
+            flipRetroLatched = false;
+          }
+        }
+      }
+
       let desiredForwardWorld: { x: number; y: number; z: number } | null = null;
       let manualAimWorldPoint: { x: number; y: number; z: number } | null = null;
 
@@ -637,15 +859,20 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
           desiredForwardWorld = lockedShipForwardWorld;
 
           const trueShipPos = getTrueOrbitalPosition(sim.floatingOrigin);
-          const lockTarget = getNearestActiveTarget(trueShipPos, sim.orientation, sim.targets);
           let convDist = 420;
-          if (lockTarget) {
-            const d = Math.hypot(
-              lockTarget.worldPosition.x - trueShipPos.x,
-              lockTarget.worldPosition.y - trueShipPos.y,
-              lockTarget.worldPosition.z - trueShipPos.z
+          const sel = sim.level2.enemies.find(
+            (e) => !e.destroyed && e.id === sim.level2.selectedEnemyId
+          );
+          if (sel) {
+            convDist = THREE.MathUtils.clamp(
+              Math.hypot(
+                sel.worldPosition.x - trueShipPos.x,
+                sel.worldPosition.y - trueShipPos.y,
+                sel.worldPosition.z - trueShipPos.z
+              ),
+              60,
+              2400
             );
-            convDist = THREE.MathUtils.clamp(d, 60, 2400);
           }
           const orig = sim.floatingOrigin.originOffset;
           manualAimWorldPoint = {
@@ -665,6 +892,17 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       }
       wasFreeLookHeld = freeLookHeld;
 
+      const injectJuiceNow = pendingJuiceRequest;
+      pendingJuiceRequest = false;
+      const cycleTargetNow = pendingCycleTarget;
+      pendingCycleTarget = false;
+      const reloadPdcNow = pendingReloadPdc;
+      pendingReloadPdc = false;
+      const launchTorpedoNow = pendingTorpedoLaunch;
+      pendingTorpedoLaunch = false;
+      const togglePdcNow = pendingTogglePdc;
+      pendingTogglePdc = false;
+
       return {
         throttleForward,
         overburn:
@@ -675,9 +913,15 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         yaw: keyYaw,
         roll,
         brake: uiBrakeHeld || keysDown.has('KeyB'),
+        flipRetrograde: flipRetroLatched || uiFlipRetroHeld,
+        injectJuice: injectJuiceNow,
         fireTurret: uiFireHeld || mouseFireDown || keysDown.has('KeyF'),
         fireCannons: uiCannonsHeld || mouseCannonDown || keysDown.has('KeyG'),
-        fireRockets: uiRocketsHeld || mouseRocketDown || keysDown.has('KeyT'),
+        fireRockets: launchTorpedoNow || uiRocketsHeld || mouseRocketDown || keysDown.has('KeyT'),
+        launchTorpedo: launchTorpedoNow || uiRocketsHeld || mouseRocketDown || keysDown.has('KeyT'),
+        cycleTarget: cycleTargetNow,
+        reloadPdc: reloadPdcNow,
+        togglePdc: togglePdcNow,
         desiredForwardWorld,
         manualAimWorldPoint,
       };
@@ -687,17 +931,16 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       _projVec.set(worldX, worldY, worldZ).project(camera);
       // Guard against behind-camera inverted projections
       if (_projVec.z < -1 || _projVec.z > 1) return null;
-      return {
-        x: (_projVec.x * 0.5 + 0.5) * viewWidth,
-        y: (-_projVec.y * 0.5 + 0.5) * viewHeight,
-      };
+      _projScreenOut.x = (_projVec.x * 0.5 + 0.5) * viewWidth;
+      _projScreenOut.y = (-_projVec.y * 0.5 + 0.5) * viewHeight;
+      return _projScreenOut;
     };
 
     const tick = () => {
       const nowMs = performance.now();
       const rawDt = Math.max(0, (nowMs - lastTimeMs) / 1000);
       lastTimeMs = nowMs;
-      const dt = Math.min(rawDt, 0.05);
+      const dt = Math.min(rawDt, 0.25);
       elapsedTotal += dt;
 
       const mode = gameStateRef.current;
@@ -711,13 +954,56 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         }
         const input = readFlightInput(freeLookHeld);
         accumulator += dt;
+        const prevOriginX = sim.floatingOrigin.originOffset.x;
+        const prevOriginY = sim.floatingOrigin.originOffset.y;
+        const prevOriginZ = sim.floatingOrigin.originOffset.z;
         while (accumulator >= FIXED_DT) {
+          _prevShipPos.set(
+            sim.floatingOrigin.localPosition.x,
+            sim.floatingOrigin.localPosition.y,
+            sim.floatingOrigin.localPosition.z
+          );
+          _prevShipQuat.set(
+            sim.orientation.x,
+            sim.orientation.y,
+            sim.orientation.z,
+            sim.orientation.w
+          );
           stepFlightSimulation(sim, input, FIXED_DT);
-          if (sim.lastCombatEvent.fired || sim.lastCombatEvent.firedCannon || sim.lastCombatEvent.firedRocket) {
-            audio.playTurretShot();
+          input.injectJuice = false;
+          input.cycleTarget = false;
+          input.reloadPdc = false;
+          input.launchTorpedo = false;
+          input.fireRockets = false;
+          input.togglePdc = false;
+          if (sim.justBlackedOut) {
+            audio.playGlocAlert(true);
+            callbacksRef.current.onTelemetry(buildSnapshot());
+          } else if (sim.justRecovered) {
+            audio.playGlocAlert(false);
+            callbacksRef.current.onTelemetry(buildSnapshot());
           }
-          if (sim.lastCombatEvent.hitPositionWorld) {
-            audio.playTargetHit(sim.lastCombatEvent.targetDestroyed);
+
+          const ev = sim.level2.lastEvent;
+          if (ev.pdcShotsCount > 0) audio.playPdcRotaryBurst(ev.pdcShotsCount);
+          if (ev.torpedoLaunched) audio.playTorpedoLaunch();
+          if (ev.enemyTorpedoLaunched) audio.playRedAlert('missile');
+          if (ev.alertEscalatedTo && ev.alertEscalatedTo !== 'clear') {
+            audio.playRedAlert(ev.alertEscalatedTo);
+          }
+          if (ev.playerCollision) {
+            audio.playHullCollision(Math.min(1, ev.collisionDamageHp / 180));
+            trauma = Math.max(trauma, 0.55);
+          }
+          if (ev.playerHitByMissile) {
+            audio.playHullCollision(1);
+            trauma = Math.max(trauma, 0.72);
+          }
+          if (ev.enemyDestroyed || ev.hazardDestroyed || ev.missileIntercepted) {
+            audio.playTargetHit(ev.enemyDestroyed);
+          }
+          if (sim.lastCombatEvent.firedCannon) {
+            audio.playTurretShot();
           }
           if (sim.lastCombatEvent.collectedPodName) {
             audio.playCollectiblePickup();
@@ -725,24 +1011,59 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
           accumulator -= FIXED_DT;
         }
 
-        const clearedNow = sim.gates.filter((g) => g.cleared).length;
-        if (clearedNow > lastClearedCount) {
-          lastClearedCount = clearedNow;
-          audio.playChime(sim.courseComplete ? 'complete' : 'gate');
+        // Repeating urgent warning beep while enemy missile is inbound
+        if (sim.level2.alert.level !== 'clear') {
+          const interval =
+            sim.level2.alert.level === 'critical'
+              ? 0.6
+              : sim.level2.alert.level === 'missile'
+              ? 1.4
+              : 2.3;
+          if (elapsedTotal - lastAlertBeepTime >= interval) {
+            lastAlertBeepTime = elapsedTotal;
+            audio.playRedAlert(sim.level2.alert.level);
+          }
         }
 
-        if (sim.courseComplete && !completedEmitted) {
+        // Shift camera & look target by the exact FloatingOrigin recenter delta so transitions are seamless
+        const shiftDx = sim.floatingOrigin.originOffset.x - prevOriginX;
+        const shiftDy = sim.floatingOrigin.originOffset.y - prevOriginY;
+        const shiftDz = sim.floatingOrigin.originOffset.z - prevOriginZ;
+        if (shiftDx !== 0 || shiftDy !== 0 || shiftDz !== 0) {
+          camera.position.x -= shiftDx;
+          camera.position.y -= shiftDy;
+          camera.position.z -= shiftDz;
+          _camCurrentLook.x -= shiftDx;
+          _camCurrentLook.y -= shiftDy;
+          _camCurrentLook.z -= shiftDz;
+          _prevShipPos.x -= shiftDx;
+          _prevShipPos.y -= shiftDy;
+          _prevShipPos.z -= shiftDz;
+        }
+
+        if (sim.levelId === 1) {
+          const clearedNow = sim.gates.filter((g) => g.cleared).length;
+          if (clearedNow > lastClearedCount) {
+            lastClearedCount = clearedNow;
+            audio.playChime(sim.courseComplete ? 'complete' : 'gate');
+          }
+        }
+
+        const shouldEndLevel = sim.courseComplete || sim.level2.playerDestroyed;
+        if (shouldEndLevel && !completedEmitted) {
           completedEmitted = true;
           callbacksRef.current.onCourseComplete(buildSnapshot());
         }
 
+        const audioScale = sim.pilotG.unconscious ? 0.2 : 1;
         audio.updateThrust(
-          sim.thrusterVisuals.mainDriveIntensity,
-          sim.thrusterVisuals.rcsAngularIntensity +
+          sim.thrusterVisuals.mainDriveIntensity * audioScale,
+          (sim.thrusterVisuals.rcsAngularIntensity +
             sim.thrusterVisuals.rcsLeft +
             sim.thrusterVisuals.rcsRight +
             sim.thrusterVisuals.rcsUp +
-            sim.thrusterVisuals.rcsDown,
+            sim.thrusterVisuals.rcsDown) *
+            audioScale,
           true
         );
       } else {
@@ -750,18 +1071,31 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         audio.updateThrust(0, 0, false);
       }
 
-      // Sync corvette position in scene frame
+      // Fixed-timestep render interpolation eliminates ship & camera micro-stutter
       const lp = sim.floatingOrigin.localPosition;
-      _shipWorldPos.set(lp.x, lp.y, lp.z);
-      corvette.root.position.copy(_shipWorldPos);
-      corvette.updateVisuals(sim, elapsedTotal);
-
-      _shipQuat.set(
+      _currShipPos.set(lp.x, lp.y, lp.z);
+      _currShipQuat.set(
         sim.orientation.x,
         sim.orientation.y,
         sim.orientation.z,
         sim.orientation.w
       );
+      const interpAlpha =
+        mode === 'playing' ? THREE.MathUtils.clamp(accumulator / FIXED_DT, 0, 1) : 1;
+      if (mode === 'playing' && _prevShipPos.distanceToSquared(_currShipPos) < 40000) {
+        _shipWorldPos.lerpVectors(_prevShipPos, _currShipPos, interpAlpha);
+        _shipQuat.slerpQuaternions(_prevShipQuat, _currShipQuat, interpAlpha);
+      } else {
+        _shipWorldPos.copy(_currShipPos);
+        _shipQuat.copy(_currShipQuat);
+        _prevShipPos.copy(_currShipPos);
+        _prevShipQuat.copy(_currShipQuat);
+      }
+      corvette.root.position.copy(_shipWorldPos);
+      corvette.updateVisuals(sim, elapsedTotal);
+      // Re-apply interpolated quaternion after updateVisuals so ship hull never snaps on non-divisible frames
+      corvette.root.quaternion.copy(_shipQuat);
+      const camDt = Math.min(dt, 0.05);
 
       // Update Free-Track camera azimuth/pitch (active while holding C, smoothly re-centers when released)
       const targetFreeAz = freeLookHeld && mouseAim.active ? mouseAim.nx * 2.35 : 0;
@@ -842,25 +1176,25 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
           _camDesiredLook.set(0, 0.9, -28).applyQuaternion(_shipQuat).add(_shipWorldPos);
         }
 
-        const dampAlpha = 1 - Math.exp(-9.5 * dt);
+        const dampAlpha = 1 - Math.exp(-8.5 * camDt);
         camera.position.lerp(_camDesiredOffset, dampAlpha);
-        _camCurrentLook.lerp(_camDesiredLook, 1 - Math.exp(-12 * dt));
+        _camCurrentLook.lerp(_camDesiredLook, 1 - Math.exp(-11.5 * camDt));
 
-        camera.up.lerp(_shipUpWorld, 1 - Math.exp(-6 * dt)).normalize();
+        camera.up.lerp(_shipUpWorld, 1 - Math.exp(-6.5 * camDt)).normalize();
         camera.lookAt(_camCurrentLook);
 
         const targetFov = 62 + sim.thrusterVisuals.mainDriveIntensity * 6;
-        camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 6, dt);
+        camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 6, camDt);
         camera.updateProjectionMatrix();
 
-        // Subtle high-G cockpit shake
-        if (sim.pilotG.gMagnitude > 5.0 && mode === 'playing') {
-          trauma = Math.min(0.4, (sim.pilotG.gMagnitude - 5.0) * 0.045);
+        // Subtle high-G cockpit shake (zeroed cleanly below threshold so ship rests rock-steady)
+        if (sim.pilotG.gMagnitude > 6.0 && mode === 'playing') {
+          trauma = Math.min(0.32, (sim.pilotG.gMagnitude - 6.0) * 0.036);
         } else {
-          trauma = Math.max(0, trauma - 1.5 * dt);
+          trauma = Math.max(0, trauma - 2.2 * camDt);
         }
-        if (trauma > 0.005) {
-          const shake = trauma * trauma * 0.04;
+        if (trauma > 0.015) {
+          const shake = trauma * trauma * 0.032;
           camera.rotation.z += Math.sin(elapsedTotal * 53) * shake;
           camera.rotation.x += Math.cos(elapsedTotal * 47) * shake * 0.6;
         }
@@ -876,20 +1210,46 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       sunKey.target.updateMatrixWorld();
 
       spaceEnv.update(sim, camera.position, elapsedTotal);
-      combatVisuals.update(
-        sim.targets,
-        sim.collectibles,
-        sim.projectiles,
+      stationVisuals.update(
+        sim.station,
         sim.floatingOrigin.originOffset,
-        sim.lastCombatEvent,
-        elapsedTotal,
-        dt
+        sim.elapsedSeconds
       );
+      // Always render unified torpedoes, 40mm AP tracers & sparks via level2Visuals;
+      // show hostile corvette meshes only in Level 2 (Level 1 renders its target drones via combatVisuals)
+      level2Visuals.setVisible(true);
+      level2Visuals.update(
+        sim.level2,
+        sim.floatingOrigin.originOffset,
+        elapsedTotal,
+        dt,
+        sim.levelId === 2
+      );
+      if (sim.levelId === 2) {
+        combatVisuals.update([], [], sim.projectiles, sim.floatingOrigin.originOffset, {
+          fired: false,
+          firedCannon: false,
+          firedRocket: false,
+          hitPositionWorld: null,
+          targetDestroyed: false,
+          collectedPodName: null,
+        }, elapsedTotal, dt);
+      } else {
+        combatVisuals.update(
+          sim.targets,
+          sim.collectibles,
+          sim.projectiles,
+          sim.floatingOrigin.originOffset,
+          sim.lastCombatEvent,
+          elapsedTotal,
+          dt
+        );
+      }
       renderer.render(scene, camera);
 
       // Update DOM-projected HUD markers directly (zero React re-render overhead)
       if (mode === 'playing') {
-        const activeGate = getActiveGate(sim);
+        const activeGate = sim.levelId === 1 ? getActiveGate(sim) : null;
         if (gateMarkerRef.current && activeGate) {
           const gx = activeGate.worldPosition.x - sim.floatingOrigin.originOffset.x;
           const gy = activeGate.worldPosition.y - sim.floatingOrigin.originOffset.y;
@@ -914,14 +1274,13 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         const proDir = getProgradeDirectionWorld(sim);
         const speedNow = lengthVec3(sim.velocityWorld);
         if (progradeMarkerRef.current && proDir) {
+          _camQuatScratch.x = camera.quaternion.x;
+          _camQuatScratch.y = camera.quaternion.y;
+          _camQuatScratch.z = camera.quaternion.z;
+          _camQuatScratch.w = camera.quaternion.w;
           const edgePt = projectDirectionEdgeClamped(
             proDir,
-            {
-              x: camera.quaternion.x,
-              y: camera.quaternion.y,
-              z: camera.quaternion.z,
-              w: camera.quaternion.w,
-            },
+            _camQuatScratch,
             camera.fov,
             viewWidth,
             viewHeight,
@@ -980,7 +1339,7 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         }
 
         if (shipBoreRef.current) {
-          const forwardWorld = rotateVec3ByQuat({ x: 0, y: 0, z: -1 }, sim.orientation);
+          const forwardWorld = rotateVec3ByQuat(_localForwardVec, sim.orientation);
           const borePt = projectToScreen(
             _shipWorldPos.x + forwardWorld.x * 320,
             _shipWorldPos.y + forwardWorld.y * 320,
@@ -994,38 +1353,46 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
           }
         }
 
-        // Target Lock Box + Ballistic Lead Pip projection
+        // Unified Target Lock Box + Ballistic Lead Pip projection (all levels use selectedEnemyId)
         const trueShipPos = getTrueOrbitalPosition(sim.floatingOrigin);
-        const lockTarget = getNearestActiveTarget(trueShipPos, sim.orientation, sim.targets);
-        if (targetMarkerRef.current && leadPipRef.current && lockTarget) {
-          const tx = lockTarget.worldPosition.x - sim.floatingOrigin.originOffset.x;
-          const ty = lockTarget.worldPosition.y - sim.floatingOrigin.originOffset.y;
-          const tz = lockTarget.worldPosition.z - sim.floatingOrigin.originOffset.z;
+        const selEnemy =
+          sim.level2.enemies.find((e) => !e.destroyed && e.id === sim.level2.selectedEnemyId) ??
+          null;
+        const activeProjTarget = selEnemy
+          ? {
+              worldPosition: selEnemy.worldPosition,
+              velocityWorld: selEnemy.velocityWorld,
+              label: `${selEnemy.name.split('·')[0].trim()} · ${Math.round(
+                Math.hypot(
+                  selEnemy.worldPosition.x - trueShipPos.x,
+                  selEnemy.worldPosition.y - trueShipPos.y,
+                  selEnemy.worldPosition.z - trueShipPos.z
+                )
+              )}m · ${Math.round(selEnemy.hp)}HP`,
+            }
+          : null;
+
+        if (targetMarkerRef.current && leadPipRef.current && activeProjTarget) {
+          const tx = activeProjTarget.worldPosition.x - sim.floatingOrigin.originOffset.x;
+          const ty = activeProjTarget.worldPosition.y - sim.floatingOrigin.originOffset.y;
+          const tz = activeProjTarget.worldPosition.z - sim.floatingOrigin.originOffset.z;
           const tPt = projectToScreen(tx, ty, tz);
           if (tPt && tPt.x >= 24 && tPt.x <= viewWidth - 24 && tPt.y >= 24 && tPt.y <= viewHeight - 24) {
             targetMarkerRef.current.style.opacity = '1';
             targetMarkerRef.current.style.transform = `translate3d(${tPt.x.toFixed(1)}px, ${tPt.y.toFixed(1)}px, 0)`;
             if (targetInfoSpanRef.current) {
-              const dist = Math.round(
-                Math.hypot(
-                  lockTarget.worldPosition.x - trueShipPos.x,
-                  lockTarget.worldPosition.y - trueShipPos.y,
-                  lockTarget.worldPosition.z - trueShipPos.z
-                )
-              );
-              targetInfoSpanRef.current.textContent = `${lockTarget.name.split('·')[0].trim()} · ${dist}m · ${lockTarget.hp}HP`;
+              targetInfoSpanRef.current.textContent = activeProjTarget.label;
             }
 
-            const turretWorld = {
-              x: trueShipPos.x + rotateVec3ByQuat(sim.turret.localOffset, sim.orientation).x,
-              y: trueShipPos.y + rotateVec3ByQuat(sim.turret.localOffset, sim.orientation).y,
-              z: trueShipPos.z + rotateVec3ByQuat(sim.turret.localOffset, sim.orientation).z,
-            };
+            const turretOffsetWorld = rotateVec3ByQuat(sim.turret.localOffset, sim.orientation);
+            _turretWorldScratch.x = trueShipPos.x + turretOffsetWorld.x;
+            _turretWorldScratch.y = trueShipPos.y + turretOffsetWorld.y;
+            _turretWorldScratch.z = trueShipPos.z + turretOffsetWorld.z;
             const leadWorld = solveBallisticLeadPoint(
-              turretWorld,
+              _turretWorldScratch,
               sim.velocityWorld,
-              lockTarget.worldPosition,
-              lockTarget.velocityWorld,
+              activeProjTarget.worldPosition,
+              activeProjTarget.velocityWorld,
               TURRET_MUZZLE_SPEED_MPS
             );
             const lPt = projectToScreen(
@@ -1048,10 +1415,52 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
           if (leadPipRef.current) leadPipRef.current.style.opacity = '0';
         }
 
-        // G-Strain tunnel vision vignette
+        // 4 Faint War Thunder Naval-Style PDC Targeting Reticles (unified across all levels)
+        for (let i = 0; i < 4; i++) {
+          const el = pdcReticleRefs.current[i];
+          const ring = pdcReticleRingRefs.current[i];
+          const pdc = sim.level2.pdcs[i];
+          if (!el || !pdc || pdc.deployProgress01 < 0.2) {
+            if (el) el.style.opacity = '0';
+            continue;
+          }
+          const pt = projectToScreen(
+            pdc.aimPointWorld.x - sim.floatingOrigin.originOffset.x,
+            pdc.aimPointWorld.y - sim.floatingOrigin.originOffset.y,
+            pdc.aimPointWorld.z - sim.floatingOrigin.originOffset.z
+          );
+          if (pt && pt.x >= 16 && pt.x <= viewWidth - 16 && pt.y >= 16 && pt.y <= viewHeight - 16) {
+            el.style.opacity = pdc.status === 'firing' ? '0.88' : pdc.targetKind === 'none' ? '0.32' : '0.62';
+            el.style.transform = `translate3d(${pt.x.toFixed(1)}px, ${pt.y.toFixed(1)}px, 0)`;
+            if (ring) {
+              ring.setAttribute(
+                'stroke',
+                pdc.status === 'reloading'
+                  ? '#fb923c'
+                  : pdc.status === 'firing'
+                  ? '#fde047'
+                  : pdc.targetKind === 'manual'
+                  ? '#f87171'
+                  : '#7dd3fc'
+              );
+            }
+          } else {
+            el.style.opacity = '0';
+          }
+        }
+
+        // G-Strain tunnel vision & G-LOC full blackout vignette
         if (vignetteRef.current) {
-          const strainAlpha = Math.min(0.82, sim.pilotG.gStrain * 0.85);
-          vignetteRef.current.style.opacity = strainAlpha.toFixed(3);
+          if (sim.pilotG.unconscious) {
+            vignetteRef.current.style.opacity = '0.97';
+            vignetteRef.current.style.background =
+              'radial-gradient(circle at center, rgba(2,4,9,0.92) 0%, rgba(2,3,8,0.97) 65%, rgba(0,0,0,0.99) 100%)';
+          } else {
+            const strainAlpha = Math.min(0.86, sim.pilotG.gStrain * 0.88);
+            vignetteRef.current.style.opacity = strainAlpha.toFixed(3);
+            vignetteRef.current.style.background =
+              'radial-gradient(circle at center, rgba(5,8,15,0) 36%, rgba(12,5,8,0.88) 85%, rgba(0,0,0,0.98) 100%)';
+          }
         }
       } else {
         if (gateMarkerRef.current) gateMarkerRef.current.style.opacity = '0';
@@ -1060,11 +1469,16 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         if (shipBoreRef.current) shipBoreRef.current.style.opacity = '0';
         if (targetMarkerRef.current) targetMarkerRef.current.style.opacity = '0';
         if (leadPipRef.current) leadPipRef.current.style.opacity = '0';
+        for (let i = 0; i < 4; i++) {
+          const el = pdcReticleRefs.current[i];
+          if (el) el.style.opacity = '0';
+        }
         if (vignetteRef.current) vignetteRef.current.style.opacity = '0';
       }
 
-      // Throttled HUD React state push (~15 Hz for smooth radar minimap updates)
-      if (nowMs - lastTelemetryPush >= 65) {
+      // Throttled HUD React state push (~15 Hz normally, ~30 Hz during G-LOC for crisp medical countdown)
+      const telemetryIntervalMs = sim.pilotG.unconscious ? 32 : 65;
+      if (nowMs - lastTelemetryPush >= telemetryIntervalMs) {
         lastTelemetryPush = nowMs;
         callbacksRef.current.onTelemetry(buildSnapshot());
       }
@@ -1102,6 +1516,8 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       corvette.dispose();
       spaceEnv.dispose();
       combatVisuals.dispose();
+      level2Visuals.dispose();
+      stationVisuals.dispose();
       textures.dispose();
       envTex.dispose();
       renderer.dispose();
@@ -1127,7 +1543,7 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         style={{
           opacity: 0,
           background:
-            'radial-gradient(circle at center, rgba(5,8,15,0) 38%, rgba(12,5,8,0.88) 88%, rgba(0,0,0,0.98) 100%)',
+            'radial-gradient(circle at center, rgba(5,8,15,0) 36%, rgba(12,5,8,0.88) 85%, rgba(0,0,0,0.98) 100%)',
         }}
       />
 
@@ -1238,13 +1654,14 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         className={`pointer-events-none fixed left-0 top-0 -ml-5 -mt-5 opacity-0 flex flex-col items-center ${
           gameState !== 'playing' ? 'hidden' : ''
         }`}
+        style={{ filter: 'drop-shadow(0 0 3px rgba(0, 0, 0, 0.92))' }}
       >
         <svg width="40" height="40" viewBox="0 0 40 40" className="text-red-400">
-          <path d="M4 12V4H12M28 4H36V12M36 28V36H28M12 36H4V28" fill="none" stroke="currentColor" strokeWidth="1.6" />
+          <path d="M4 12V4H12M28 4H36V12M36 28V36H28M12 36H4V28" fill="none" stroke="currentColor" strokeWidth="1.8" />
         </svg>
         <span
           ref={targetInfoSpanRef}
-          className="mt-0.5 text-[10px] font-mono-tabular text-red-300 hud-text-stroke whitespace-nowrap"
+          className="mt-0.5 rounded-sm bg-slate-950/65 px-1.5 py-0.5 text-[10px] font-mono-tabular text-red-200 hud-text-stroke whitespace-nowrap"
         >
           Target
         </span>
@@ -1263,6 +1680,40 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
           <circle cx="10" cy="10" r="1.5" fill="currentColor" />
         </svg>
       </div>
+
+      {/* 4 Faint War Thunder Naval-Style PDC Targeting Reticles (01 TOP, 02 BOT, 03 PORT, 04 STBD) */}
+      {(['01', '02', '03', '04'] as const).map((code, idx) => (
+        <div
+          key={code}
+          ref={(el) => {
+            pdcReticleRefs.current[idx] = el;
+          }}
+          aria-hidden="true"
+          className={`pointer-events-none fixed left-0 top-0 -ml-3 -mt-3 opacity-0 flex flex-col items-center ${
+            gameState !== 'playing' ? 'hidden' : ''
+          }`}
+          style={{ filter: 'drop-shadow(0 0 2px rgba(0, 0, 0, 0.9))' }}
+        >
+          <svg width="24" height="24" viewBox="0 0 24 24">
+            <circle
+              ref={(el) => {
+                pdcReticleRingRefs.current[idx] = el;
+              }}
+              cx="12"
+              cy="12"
+              r="8.5"
+              fill="none"
+              stroke="#7dd3fc"
+              strokeWidth="1.2"
+              strokeDasharray="4 3"
+            />
+            <circle cx="12" cy="12" r="1.4" fill="#e0f2fe" />
+          </svg>
+          <span className="font-mono-tabular text-[8px] text-sky-100/90 hud-text-stroke leading-none mt-0.5">
+            {code}
+          </span>
+        </div>
+      ))}
     </div>
   );
 };

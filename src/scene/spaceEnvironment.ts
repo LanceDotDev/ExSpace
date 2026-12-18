@@ -206,8 +206,19 @@ export function createSpaceEnvironment(scene: THREE.Scene): SpaceEnvironmentRig 
     }
     buoyInstanced.instanceMatrix.needsUpdate = true;
 
+    // Show waypoint gates only in Level 1 Flight Sandbox (keep Level 2 debris field clean)
+    const showGates = state.levelId === 1;
+    gateGroup.visible = showGates;
+    if (!showGates) return;
+
     // Update waypoint gates relative to floating origin
-    const nextGateIdx = state.gates.findIndex((g) => !g.cleared);
+    let nextGateIdx = -1;
+    for (let i = 0; i < state.gates.length; i++) {
+      if (!state.gates[i].cleared) {
+        nextGateIdx = i;
+        break;
+      }
+    }
     for (let i = 0; i < state.gates.length; i++) {
       const gate = state.gates[i];
       const entry = gateEntries[i];

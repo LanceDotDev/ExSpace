@@ -27,31 +27,31 @@ namespace OrbitalSim.Data
 
         [Tooltip("Propellant burn rate of the Main Drive at 100% nominal throttle (kg/s).")]
         [Min(0f)]
-        public float mainDriveBurnRateKgPerSec = 18f;
+        public float mainDriveBurnRateKgPerSec = 16f;
 
         [Tooltip("Propellant burn rate of the Main Drive during Shift overburn boost (kg/s).")]
         [Min(0f)]
-        public float mainDriveBoostBurnRateKgPerSec = 46f;
+        public float mainDriveBoostBurnRateKgPerSec = 44f;
 
         [Tooltip("Propellant burn rate of RCS thrusters at full single-axis output (kg/s).")]
         [Min(0f)]
-        public float rcsBurnRateKgPerSec = 4.5f;
+        public float rcsBurnRateKgPerSec = 5.2f;
 
         [Header("Propulsion (Newtons & Newton-meters)")]
         [Tooltip("Main Drive forward (+Z) thrust at nominal throttle (N).")]
         [Min(0f)]
-        public float mainDriveThrustN = 1650000f;
+        public float mainDriveThrustN = 1850000f;
 
         [Tooltip("Main Drive forward (+Z) thrust during Shift overburn boost (N).")]
         [Min(0f)]
-        public float mainDriveBoostThrustN = 4200000f;
+        public float mainDriveBoostThrustN = 5200000f;
 
         [Tooltip("6-axis RCS translation thrust along each local axis (N).")]
         [Min(0f)]
-        public float rcsLinearThrustN = 420000f;
+        public float rcsLinearThrustN = 1350000f;
 
         [Tooltip("RCS rotational torque around local Pitch (X), Yaw (Y), and Roll (Z) axes (N*m).")]
-        public Vector3 rcsRotationalTorqueNm = new Vector3(240000f, 240000f, 195000f);
+        public Vector3 rcsRotationalTorqueNm = new Vector3(1850000f, 1850000f, 680000f);
 
         [Header("Inertia & Crew Geometry")]
         [Tooltip("Diagonal inertia tensor at dry mass in ship-local frame (kg*m^2).")]
@@ -60,18 +60,31 @@ namespace OrbitalSim.Data
         [Tooltip("Local offset of the Bow CIC Pilot Seat from ship Center of Mass (meters, +Z is forward).")]
         public Vector3 pilotSeatLocalOffset = new Vector3(0f, 0.15f, 8.0f);
 
+        [Header("Pilot Physiology & G-LOC (Expanse Crash Couch)")]
+        [Min(1f)]
+        public float pilotSustainedSafeG = 3.8f;
+
+        [Min(2f)]
+        public float pilotCriticalG = 6.5f;
+
+        [Min(3f)]
+        public float pilotGLocThresholdG = 9.8f;
+
+        [Min(1f)]
+        public float gLocRecoverySeconds = 5.0f;
+
         [Header("Flight Assist Gains")]
         [Tooltip("Proportional gain for Flight Assist linear velocity damping.")]
         [Min(0.1f)]
-        public float flightAssistLinearGain = 1.8f;
+        public float flightAssistLinearGain = 2.6f;
 
         [Tooltip("Proportional gain for Flight Assist angular velocity damping.")]
         [Min(0.1f)]
-        public float flightAssistAngularGain = 4.6f;
+        public float flightAssistAngularGain = 6.8f;
 
         [Tooltip("Proportional gain when holding Kill Velocity Brake (B).")]
         [Min(0.1f)]
-        public float brakeGain = 3.0f;
+        public float brakeGain = 3.8f;
 
         [Header("Future Systems Placeholders (Levels 2-6)")]
         [Tooltip("Baseline thermal output generated during nominal operation (kW).")]

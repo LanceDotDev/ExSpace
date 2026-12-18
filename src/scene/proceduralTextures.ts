@@ -8,57 +8,78 @@ export interface ProceduralTextureSet {
 }
 
 export function createProceduralTextures(maxAnisotropy: number): ProceduralTextureSet {
-  // 1. Industrial Spacecraft Hull Plating Albedo
+  // 1. Crisp Blueprint Slate-Grey Hull Armor Plating (1024x1024)
+  const size = 1024;
   const hullCanvas = document.createElement('canvas');
-  hullCanvas.width = 512;
-  hullCanvas.height = 512;
+  hullCanvas.width = size;
+  hullCanvas.height = size;
   const ctx = hullCanvas.getContext('2d')!;
 
-  ctx.fillStyle = '#475161';
-  ctx.fillRect(0, 0, 512, 512);
+  ctx.fillStyle = '#6c7788';
+  ctx.fillRect(0, 0, size, size);
 
-  // Subtle brushed armor variation
-  for (let i = 0; i < 420; i++) {
-    const y = (i * 19) % 512;
-    const alpha = 0.03 + ((i * 7) % 10) * 0.005;
-    ctx.fillStyle = i % 2 === 0 ? `rgba(255,255,255,${alpha})` : `rgba(10,15,24,${alpha})`;
-    ctx.fillRect(0, y, 512, 2);
-  }
-
-  // Armor panel grid seams
-  ctx.strokeStyle = '#252c38';
-  ctx.lineWidth = 3;
-  for (let x = 0; x <= 512; x += 128) {
-    ctx.beginPath();
-    ctx.moveTo(x, 0);
-    ctx.lineTo(x, 512);
-    ctx.stroke();
-  }
-  for (let y = 0; y <= 512; y += 128) {
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(512, y);
-    ctx.stroke();
-  }
-
-  // Secondary bevel highlight along panel edges
-  ctx.strokeStyle = 'rgba(203, 213, 225, 0.14)';
-  ctx.lineWidth = 1.5;
-  for (let x = 4; x < 512; x += 128) {
-    for (let y = 4; y < 512; y += 128) {
-      ctx.strokeRect(x, y, 120, 120);
-      // Corner rivets
-      ctx.fillStyle = 'rgba(226, 232, 240, 0.25)';
-      ctx.fillRect(x + 6, y + 6, 3, 3);
-      ctx.fillRect(x + 111, y + 6, 3, 3);
-      ctx.fillRect(x + 6, y + 111, 3, 3);
-      ctx.fillRect(x + 111, y + 111, 3, 3);
+  // Subtle tonal panel variation per armor plate (matching blueprint slate panels)
+  const step = 256;
+  const panelShades = ['#697586', '#727e90', '#636f80', '#778395'];
+  let idx = 0;
+  for (let gx = 0; gx < size; gx += step) {
+    for (let gy = 0; gy < size; gy += step) {
+      ctx.fillStyle = panelShades[idx % panelShades.length];
+      ctx.fillRect(gx, gy, step, step);
+      idx++;
     }
   }
 
-  // Subtle hazard stripe accent on one edge
-  ctx.fillStyle = 'rgba(245, 158, 11, 0.32)';
-  ctx.fillRect(10, 244, 108, 6);
+  // Fine brushed directional grain
+  for (let i = 0; i < 650; i++) {
+    const y = (i * 23) % size;
+    const alpha = 0.02 + ((i * 11) % 7) * 0.004;
+    ctx.fillStyle = i % 2 === 0 ? `rgba(255,255,255,${alpha})` : `rgba(12,18,28,${alpha})`;
+    ctx.fillRect(0, y, size, 2);
+  }
+
+  // Primary & secondary recessed panel seams
+  ctx.strokeStyle = '#252d3a';
+  ctx.lineWidth = 4;
+  for (let p = 0; p <= size; p += step) {
+    ctx.beginPath();
+    ctx.moveTo(p, 0);
+    ctx.lineTo(p, size);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(0, p);
+    ctx.lineTo(size, p);
+    ctx.stroke();
+  }
+
+  ctx.strokeStyle = '#333d4d';
+  ctx.lineWidth = 2;
+  for (let p = 128; p < size; p += step) {
+    ctx.beginPath();
+    ctx.moveTo(p, 0);
+    ctx.lineTo(p, size);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(0, p);
+    ctx.lineTo(size, p);
+    ctx.stroke();
+  }
+
+  // Bevel edge highlights & corner fastener rivets
+  for (let gx = 0; gx < size; gx += 128) {
+    for (let gy = 0; gy < size; gy += 128) {
+      ctx.strokeStyle = 'rgba(226, 232, 240, 0.16)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(gx + 4, gy + 4, 120, 120);
+
+      ctx.fillStyle = 'rgba(226, 232, 240, 0.28)';
+      ctx.fillRect(gx + 9, gy + 9, 4, 4);
+      ctx.fillRect(gx + 115, gy + 9, 4, 4);
+      ctx.fillRect(gx + 9, gy + 115, 4, 4);
+      ctx.fillRect(gx + 115, gy + 115, 4, 4);
+    }
+  }
 
   const hullAlbedo = new THREE.CanvasTexture(hullCanvas);
   hullAlbedo.colorSpace = THREE.SRGBColorSpace;
@@ -68,23 +89,34 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
 
   // 2. Matching Bump / Micro-relief Texture (linear space)
   const bumpCanvas = document.createElement('canvas');
-  bumpCanvas.width = 512;
-  bumpCanvas.height = 512;
+  bumpCanvas.width = size;
+  bumpCanvas.height = size;
   const bCtx = bumpCanvas.getContext('2d')!;
   bCtx.fillStyle = '#808080';
-  bCtx.fillRect(0, 0, 512, 512);
-  bCtx.strokeStyle = '#202020';
-  bCtx.lineWidth = 4;
-  for (let x = 0; x <= 512; x += 128) {
+  bCtx.fillRect(0, 0, size, size);
+
+  bCtx.strokeStyle = '#181818';
+  bCtx.lineWidth = 6;
+  for (let p = 0; p <= size; p += step) {
     bCtx.beginPath();
-    bCtx.moveTo(x, 0);
-    bCtx.lineTo(x, 512);
+    bCtx.moveTo(p, 0);
+    bCtx.lineTo(p, size);
+    bCtx.stroke();
+    bCtx.beginPath();
+    bCtx.moveTo(0, p);
+    bCtx.lineTo(size, p);
     bCtx.stroke();
   }
-  for (let y = 0; y <= 512; y += 128) {
+  bCtx.strokeStyle = '#383838';
+  bCtx.lineWidth = 3;
+  for (let p = 128; p < size; p += step) {
     bCtx.beginPath();
-    bCtx.moveTo(0, y);
-    bCtx.lineTo(512, y);
+    bCtx.moveTo(p, 0);
+    bCtx.lineTo(p, size);
+    bCtx.stroke();
+    bCtx.beginPath();
+    bCtx.moveTo(0, p);
+    bCtx.lineTo(size, p);
     bCtx.stroke();
   }
 

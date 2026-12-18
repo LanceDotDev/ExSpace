@@ -21,16 +21,21 @@ namespace OrbitalSim.Physics.FlightAndMomentum
         [SerializeField] private ShipConfigSO shipConfig;
         [SerializeField] private bool enableWarThunderMouseAim = true;
         [SerializeField] private Camera flightCamera;
-        [SerializeField] private float mouseAimGain = 2.8f;
-        [SerializeField] private float mouseAimDamping = 1.45f;
+        [SerializeField] private float mouseAimGain = 5.2f;
+        [SerializeField] private float mouseAimDamping = 2.1f;
         [SerializeField] private float fallbackMouseSensitivity = 0.08f;
+
+        // Dead-man Newtonian Assist safety limits during G-LOC (mirrored in src/sim/flightController.ts)
+        private const float UnconsciousRcsCapMultiplier = 1.15f;
+        private const float PilotSeatSafeForceFactor = 0.72f;
+        private const float UnconsciousTorqueDampingScale = 0.55f;
 
         private Rigidbody _rb;
         private GForceSolver _gForceSolver;
 
         private InputAction _throttleAction;     // W / S
         private InputAction _strafeXAction;      // A / D
-        private InputAction _strafeYAction;      // Space / LeftCtrl or C
+        private InputAction _strafeYAction;      // Space / LeftCtrl
         private InputAction _rollAction;         // Q / E
         private InputAction _pitchKeyAction;     // UpArrow / DownArrow
         private InputAction _yawKeyAction;       // LeftArrow / RightArrow
@@ -38,6 +43,8 @@ namespace OrbitalSim.Physics.FlightAndMomentum
         private InputAction _brakeAction;        // B
         private InputAction _toggleAssistAction; // Z
         private InputAction _freeLookGunAimAction; // C (hold: pause ship mouse-steer + free-look + manual guns)
+        private InputAction _flipRetroAction;    // N (Expanse Flip-to-Retrograde)
+        private InputAction _injectJuiceAction;  // J (Crash-couch Juice cocktail)
 
         private Vector3? _lockedMouseAimDirWorld;
 
@@ -80,11 +87,13 @@ namespace OrbitalSim.Physics.FlightAndMomentum
         {
             SetFlightInputsEnabled(true);
             _toggleAssistAction.performed += HandleToggleFlightAssist;
+            _injectJuiceAction.performed += HandleInjectJuice;
         }
 
         private void OnDisable()
         {
             _toggleAssistAction.performed -= HandleToggleFlightAssist;
+            _injectJuiceAction.performed -= HandleInjectJuice;
             SetFlightInputsEnabled(false);
         }
 
@@ -139,22 +148,32 @@ namespace OrbitalSim.Physics.FlightAndMomentum
             float dt = Time.fixedDeltaTime;
             bool hasPropellant = RemainingPropellantKg > 0.01f;
 
+            bool pilotUnconscious = _gForceSolver != null && _gForceSolver.IsPilotUnconscious;
+
             ReadFlightControlInputs(
                 out Vector3 moveInput,
                 out Vector3 rotInput,
                 out bool boostHeld,
                 out bool brakeHeld);
 
+            if (pilotUnconscious)
+            {
+                moveInput = Vector3.zero;
+                rotInput = Vector3.zero;
+                boostHeld = false;
+                brakeHeld = false;
+            }
+
             Vector3 localVel = transform.InverseTransformDirection(_rb.linearVelocity);
             Vector3 localOmega = transform.InverseTransformDirection(_rb.angularVelocity);
 
             float propellantBurnKg = 0f;
             Vector3 netForceLocal = hasPropellant
-                ? ComputeShipLocalThrustForces(moveInput, localVel, boostHeld, brakeHeld, dt, ref propellantBurnKg)
+                ? ComputeShipLocalThrustForces(moveInput, localVel, boostHeld, brakeHeld, pilotUnconscious, dt, ref propellantBurnKg)
                 : Vector3.zero;
 
             Vector3 netTorqueLocal = hasPropellant
-                ? ComputeShipLocalControlTorques(rotInput, localOmega, brakeHeld, dt, ref propellantBurnKg)
+                ? ComputeShipLocalControlTorques(rotInput, localOmega, brakeHeld, pilotUnconscious, dt, ref propellantBurnKg)
                 : Vector3.zero;
 
             ConsumePropellantAndUpdateInertia(propellantBurnKg);
@@ -163,7 +182,12 @@ namespace OrbitalSim.Physics.FlightAndMomentum
             _rb.AddRelativeForce(netForceLocal, ForceMode.Force);
             _rb.AddRelativeTorque(netTorqueLocal, ForceMode.Force);
 
-            SolveAngularAccelerationAndSeatGs(netForceLocal, netTorqueLocal, localOmega);
+            bool wasUnconscious = pilotUnconscious;
+            SolveAngularAccelerationAndSeatGs(netForceLocal, netTorqueLocal, localOmega, dt);
+            if (!wasUnconscious && _gForceSolver != null && _gForceSolver.IsPilotUnconscious)
+            {
+                FlightAssistEnabled = true;
+            }
         }
 
         /// <summary>Configures the Unity 6 Rigidbody for zero hidden damping and explicit inertial control.</summary>
@@ -216,6 +240,8 @@ namespace OrbitalSim.Physics.FlightAndMomentum
             _brakeAction = new InputAction("KillVelocity", InputActionType.Button, "<Keyboard>/b");
             _toggleAssistAction = new InputAction("ToggleFlightAssist", InputActionType.Button, "<Keyboard>/z");
             _freeLookGunAimAction = new InputAction("FreeLookGunAim", InputActionType.Button, "<Keyboard>/c");
+            _flipRetroAction = new InputAction("FlipRetrograde", InputActionType.Button, "<Keyboard>/n");
+            _injectJuiceAction = new InputAction("InjectJuice", InputActionType.Button, "<Keyboard>/j");
         }
 
         /// <summary>Enables or disables all flight InputActions symmetrically on component lifecycle changes.</summary>
@@ -233,6 +259,8 @@ namespace OrbitalSim.Physics.FlightAndMomentum
                 _brakeAction.Enable();
                 _toggleAssistAction.Enable();
                 _freeLookGunAimAction.Enable();
+                _flipRetroAction.Enable();
+                _injectJuiceAction.Enable();
             }
             else
             {
@@ -246,6 +274,8 @@ namespace OrbitalSim.Physics.FlightAndMomentum
                 _brakeAction.Disable();
                 _toggleAssistAction.Disable();
                 _freeLookGunAimAction.Disable();
+                _flipRetroAction.Disable();
+                _injectJuiceAction.Disable();
             }
         }
 
@@ -262,12 +292,21 @@ namespace OrbitalSim.Physics.FlightAndMomentum
             _brakeAction?.Dispose();
             _toggleAssistAction?.Dispose();
             _freeLookGunAimAction?.Dispose();
+            _flipRetroAction?.Dispose();
+            _injectJuiceAction?.Dispose();
         }
 
-        /// <summary>Toggles Flight Assist velocity/rotation damping on Z key press.</summary>
+        /// <summary>Toggles Flight Assist velocity/rotation damping on Z key press (locked during G-LOC).</summary>
         private void HandleToggleFlightAssist(InputAction.CallbackContext ctx)
         {
+            if (_gForceSolver != null && _gForceSolver.IsPilotUnconscious) return;
             FlightAssistEnabled = !FlightAssistEnabled;
+        }
+
+        /// <summary>Injects one dose of crash-couch Juice cocktail on J key press.</summary>
+        private void HandleInjectJuice(InputAction.CallbackContext ctx)
+        {
+            _gForceSolver?.TryInjectJuice();
         }
 
         /// <summary>Samples 6-DOF keyboard and focused mouse-look rates from the New Input System.</summary>
@@ -306,7 +345,11 @@ namespace OrbitalSim.Physics.FlightAndMomentum
         private Vector2 ComputeWarThunderMouseAimCommand(Vector3 localOmega)
         {
             Vector3 desiredWorldDir;
-            if (IsFreeLookGunAimHeld)
+            if (_flipRetroAction != null && _flipRetroAction.IsPressed() && _rb.linearVelocity.sqrMagnitude > 2.25f)
+            {
+                desiredWorldDir = -_rb.linearVelocity.normalized;
+            }
+            else if (IsFreeLookGunAimHeld)
             {
                 // Hold the pre-C ship forward heading steady while camera free-tracks and guns follow cursor
                 if (!_lockedMouseAimDirWorld.HasValue)
@@ -358,39 +401,55 @@ namespace OrbitalSim.Physics.FlightAndMomentum
             Vector3 localVelocity,
             bool boostHeld,
             bool brakeHeld,
+            bool pilotUnconscious,
             float dt,
             ref float propellantBurnKg)
         {
             Vector3 netForceLocal = Vector3.zero;
-            float throttle = moveInput.z;
-
-            if (boostHeld || throttle > 0.05f)
+            if (!pilotUnconscious)
             {
-                float cmd = boostHeld ? 1f : Mathf.Clamp01(throttle);
-                float driveForce = boostHeld ? shipConfig.mainDriveBoostThrustN : shipConfig.mainDriveThrustN * cmd;
-                float driveRate = boostHeld ? shipConfig.mainDriveBoostBurnRateKgPerSec : shipConfig.mainDriveBurnRateKgPerSec * cmd;
-                netForceLocal.z += driveForce;
-                propellantBurnKg += driveRate * dt;
+                float throttle = moveInput.z;
+                if (boostHeld || throttle > 0.05f)
+                {
+                    float cmd = boostHeld ? 1f : Mathf.Clamp01(throttle);
+                    float driveForce = boostHeld ? shipConfig.mainDriveBoostThrustN : shipConfig.mainDriveThrustN * cmd;
+                    float driveRate = boostHeld ? shipConfig.mainDriveBoostBurnRateKgPerSec : shipConfig.mainDriveBurnRateKgPerSec * cmd;
+                    netForceLocal.z += driveForce;
+                    propellantBurnKg += driveRate * dt;
+                }
+                else if (throttle < -0.05f)
+                {
+                    float retroCmd = Mathf.Clamp01(-throttle);
+                    netForceLocal.z -= shipConfig.rcsLinearThrustN * retroCmd;
+                    propellantBurnKg += shipConfig.rcsBurnRateKgPerSec * retroCmd * dt;
+                }
+
+                netForceLocal.x += Mathf.Clamp(moveInput.x, -1f, 1f) * shipConfig.rcsLinearThrustN;
+                netForceLocal.y += Mathf.Clamp(moveInput.y, -1f, 1f) * shipConfig.rcsLinearThrustN;
             }
-            else if (throttle < -0.05f)
-            {
-                float retroCmd = Mathf.Clamp01(-throttle);
-                netForceLocal.z -= shipConfig.rcsLinearThrustN * retroCmd;
-                propellantBurnKg += shipConfig.rcsBurnRateKgPerSec * retroCmd * dt;
-            }
 
-            netForceLocal.x += Mathf.Clamp(moveInput.x, -1f, 1f) * shipConfig.rcsLinearThrustN;
-            netForceLocal.y += Mathf.Clamp(moveInput.y, -1f, 1f) * shipConfig.rcsLinearThrustN;
-
-            if (FlightAssistEnabled || brakeHeld)
+            if (FlightAssistEnabled || (!pilotUnconscious && brakeHeld))
             {
-                Vector3 assistInput = boostHeld ? new Vector3(moveInput.x, moveInput.y, 1f) : moveInput;
-                netForceLocal += FlightAssistSystem.ComputeLinearCounterThrust(
+                Vector3 assistInput = !pilotUnconscious && boostHeld ? new Vector3(moveInput.x, moveInput.y, 1f) : moveInput;
+                Vector3 assistForce = FlightAssistSystem.ComputeLinearCounterThrust(
                     shipConfig,
                     localVelocity,
                     TotalMassKg,
                     assistInput,
-                    brakeHeld);
+                    !pilotUnconscious && brakeHeld);
+
+                if (pilotUnconscious)
+                {
+                    float safeMaxForceN = Mathf.Min(
+                        shipConfig.rcsLinearThrustN * UnconsciousRcsCapMultiplier,
+                        shipConfig.pilotSustainedSafeG * PilotSeatSafeForceFactor * TotalMassKg * GForceSolver.StandardGravityMps2);
+                    if (assistForce.magnitude > safeMaxForceN && assistForce.sqrMagnitude > 1e-4f)
+                    {
+                        assistForce = assistForce.normalized * safeMaxForceN;
+                    }
+                }
+
+                netForceLocal += assistForce;
             }
 
             float lateralRcsSqr = netForceLocal.x * netForceLocal.x + netForceLocal.y * netForceLocal.y;
@@ -410,36 +469,48 @@ namespace OrbitalSim.Physics.FlightAndMomentum
             Vector3 rotInput,
             Vector3 localOmega,
             bool brakeHeld,
+            bool pilotUnconscious,
             float dt,
             ref float propellantBurnKg)
         {
             Vector3 maxTorque = shipConfig.rcsRotationalTorqueNm;
-            bool manualPitchYawOverride = Mathf.Abs(rotInput.x) >= 0.05f || Mathf.Abs(rotInput.y) >= 0.05f;
-            bool usingMouseAim = enableWarThunderMouseAim && !manualPitchYawOverride;
+            Vector3 netTorqueLocal = Vector3.zero;
+            bool usingMouseAim = false;
 
-            float pitchCmd = Mathf.Clamp(rotInput.x, -1f, 1f);
-            float yawCmd = Mathf.Clamp(rotInput.y, -1f, 1f);
-            if (usingMouseAim)
+            if (!pilotUnconscious)
             {
-                Vector2 aimCmd = ComputeWarThunderMouseAimCommand(localOmega);
-                pitchCmd = aimCmd.x;
-                yawCmd = aimCmd.y;
+                bool manualPitchYawOverride = Mathf.Abs(rotInput.x) >= 0.05f || Mathf.Abs(rotInput.y) >= 0.05f;
+                usingMouseAim = enableWarThunderMouseAim && !manualPitchYawOverride;
+
+                float pitchCmd = Mathf.Clamp(rotInput.x, -1f, 1f);
+                float yawCmd = Mathf.Clamp(rotInput.y, -1f, 1f);
+                if (usingMouseAim)
+                {
+                    Vector2 aimCmd = ComputeWarThunderMouseAimCommand(localOmega);
+                    pitchCmd = aimCmd.x;
+                    yawCmd = aimCmd.y;
+                }
+
+                netTorqueLocal = new Vector3(
+                    pitchCmd * maxTorque.x,
+                    yawCmd * maxTorque.y,
+                    Mathf.Clamp(rotInput.z, -1f, 1f) * maxTorque.z);
             }
 
-            Vector3 netTorqueLocal = new Vector3(
-                pitchCmd * maxTorque.x,
-                yawCmd * maxTorque.y,
-                Mathf.Clamp(rotInput.z, -1f, 1f) * maxTorque.z);
-
-            if (FlightAssistEnabled || brakeHeld)
+            if (FlightAssistEnabled || (!pilotUnconscious && brakeHeld))
             {
                 Vector3 assistMaskInput = usingMouseAim ? new Vector3(1f, 1f, rotInput.z) : rotInput;
-                netTorqueLocal += FlightAssistSystem.ComputeAngularCounterTorque(
+                Vector3 dampTorque = FlightAssistSystem.ComputeAngularCounterTorque(
                     shipConfig,
                     localOmega,
                     _rb.inertiaTensor,
                     assistMaskInput,
-                    brakeHeld);
+                    !pilotUnconscious && brakeHeld);
+                if (pilotUnconscious)
+                {
+                    dampTorque *= UnconsciousTorqueDampingScale;
+                }
+                netTorqueLocal += dampTorque;
             }
 
             float torqueNorm =
@@ -476,11 +547,12 @@ namespace OrbitalSim.Physics.FlightAndMomentum
             _rb.inertiaTensor = Vector3.Max(Vector3.one * 100f, shipConfig.baseInertiaTensor * massRatio);
         }
 
-        /// <summary>Computes Euler rigid-body angular acceleration alpha and evaluates PilotSeat G-loads.</summary>
+        /// <summary>Computes Euler rigid-body angular acceleration alpha and evaluates PilotSeat G-loads & G-LOC.</summary>
         private void SolveAngularAccelerationAndSeatGs(
             Vector3 netForceLocal,
             Vector3 netTorqueLocal,
-            Vector3 localOmega)
+            Vector3 localOmega,
+            float dt)
         {
             Vector3 inertia = _rb.inertiaTensor;
             Vector3 gyroscopicTorque = Vector3.Cross(localOmega, Vector3.Scale(inertia, localOmega));
@@ -497,7 +569,12 @@ namespace OrbitalSim.Physics.FlightAndMomentum
                 alphaLocal,
                 localOmega,
                 _rb.centerOfMass,
-                shipConfig.pilotSeatLocalOffset);
+                shipConfig.pilotSeatLocalOffset,
+                shipConfig.pilotSustainedSafeG,
+                shipConfig.pilotCriticalG,
+                shipConfig.pilotGLocThresholdG,
+                shipConfig.gLocRecoverySeconds,
+                dt);
         }
     }
 }

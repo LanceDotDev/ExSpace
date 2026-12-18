@@ -78,15 +78,42 @@ export interface TurretState {
   lockedTargetId: number | null;
 }
 
-// Tuned muzzle velocities across all 3 blueprint weapon systems
-export const TURRET_MUZZLE_SPEED_MPS = 780;
-export const TURRET_FIRE_INTERVAL_SEC = 0.14;
-export const CANNON_MUZZLE_SPEED_MPS = 1520;
+// Tuned Expanse hypervelocity weapon parameters across all 3 blueprint systems
+export const TURRET_MUZZLE_SPEED_MPS = 1150;
+export const TURRET_FIRE_INTERVAL_SEC = 0.12;
+export const CANNON_MUZZLE_SPEED_MPS = 2600;
 export const CANNON_FIRE_INTERVAL_SEC = 0.48;
-export const ROCKET_BASE_SPEED_MPS = 320;
-export const ROCKET_FIRE_INTERVAL_SEC = 1.1;
+export const ROCKET_BASE_SPEED_MPS = 360;
+export const ROCKET_FIRE_INTERVAL_SEC = 1.05;
 export const TURRET_MAX_PROJECTILES = 72;
-export const TURRET_BASE_SLEW_RAD_S = 4.4;
+export const TURRET_BASE_SLEW_RAD_S = 5.4;
+
+const PDC_DAMAGE = 35;
+const PDC_LIFETIME_SEC = 3.2;
+const PDC_MUZZLE_OFFSET_M = 1.5;
+const PDC_FLASH_SEC = 0.055;
+const CANNON_DAMAGE = 75;
+const CANNON_LIFETIME_SEC = 2.6;
+const CANNON_FLASH_SEC = 0.11;
+const ROCKET_DAMAGE = 95;
+const ROCKET_LIFETIME_SEC = 5.5;
+const ROCKET_FLASH_SEC = 0.18;
+const ROCKET_MAX_SPEED_MPS = 620;
+const ROCKET_ACCEL_MPS2 = 230;
+const ROCKET_LEAD_SPEED_BIAS_MPS = 140;
+const ROCKET_STEER_GAIN = 5.6;
+const ROCKET_PROXIMITY_RADIUS_M = 2.2;
+const KINETIC_HIT_PADDING_M = 0.7;
+const TURRET_G_PENALTY_THRESHOLD_G = 4.5;
+const TURRET_G_PENALTY_SLOPE = 0.14;
+const TARGET_KO_DISSOLVE_SEC = 0.4;
+const TARGET_HIT_FLASH_SEC = 0.08;
+const HIT_LABEL_HOLD_SEC = 1.6;
+const VLS_POD_OFFSETS_LOCAL: readonly Vec3[] = [
+  { x: -1.24, y: 0.68, z: -2.4 },
+  { x: 1.24, y: 0.68, z: -2.4 },
+];
+const BOW_CANNON_MUZZLE_X_OFFSETS: readonly number[] = [-0.46, 0.46];
 
 export function createInitialTargets(): TargetDrone[] {
   const specs: Array<{
@@ -190,9 +217,10 @@ export function createInitialTurretState(): TurretState {
 
 /**
  * Computes exact quadratic ballistic intercept point in world space.
- * Because rounds inherit full shooter velocity (v_round = v_shooter + u_aim * muzzleSpeed),
- * the relative velocity between target and shooter is (v_target - v_shooter), so aiming at
- * p_target + (v_target - v_shooter) * t guarantees a direct intercept on moving targets.
+ * Because rounds inherit full shooter velocity (`v_round = v_shooter + u_aim * muzzleSpeed`),
+ * the relative velocity is `(v_target - v_shooter)`, so aiming at
+ * `p_target + (v_target - v_shooter) * t` guarantees a direct intercept on moving targets.
+ * Uses pure scalar arithmetic to avoid per-call vector/array allocations.
  */
 export function solveBallisticLeadPoint(
   shooterPos: DoubleVector3,
@@ -201,57 +229,78 @@ export function solveBallisticLeadPoint(
   targetVel: Vec3,
   projectileSpeedMps: number
 ): DoubleVector3 {
-  const relPos = subVec3(targetPos, shooterPos);
-  const relVel = subVec3(targetVel, shooterVel);
-  const a = dotVec3(relVel, relVel) - projectileSpeedMps * projectileSpeedMps;
-  const b = 2 * dotVec3(relPos, relVel);
-  const c = dotVec3(relPos, relPos);
+  const rx = targetPos.x - shooterPos.x;
+  const ry = targetPos.y - shooterPos.y;
+  const rz = targetPos.z - shooterPos.z;
+  const vx = targetVel.x - shooterVel.x;
+  const vy = targetVel.y - shooterVel.y;
+  const vz = targetVel.z - shooterVel.z;
 
-  let t = lengthVec3(relPos) / Math.max(1, projectileSpeedMps);
+  const a = vx * vx + vy * vy + vz * vz - projectileSpeedMps * projectileSpeedMps;
+  const b = 2 * (rx * vx + ry * vy + rz * vz);
+  const c = rx * rx + ry * ry + rz * rz;
+
+  let t = Math.sqrt(c) / Math.max(1, projectileSpeedMps);
   if (Math.abs(a) > 1e-4) {
     const disc = b * b - 4 * a * c;
     if (disc >= 0) {
       const sqrtD = Math.sqrt(disc);
-      const t1 = (-b - sqrtD) / (2 * a);
-      const t2 = (-b + sqrtD) / (2 * a);
-      const candidates = [t1, t2].filter((v) => v > 0.005);
-      if (candidates.length > 0) {
-        t = Math.min(...candidates);
-      }
+      const inv2A = 1 / (2 * a);
+      const t1 = (-b - sqrtD) * inv2A;
+      const t2 = (-b + sqrtD) * inv2A;
+      let best = Infinity;
+      if (t1 > 0.005 && t1 < best) best = t1;
+      if (t2 > 0.005 && t2 < best) best = t2;
+      if (best < Infinity) t = best;
     }
   } else if (Math.abs(b) > 1e-4) {
     const linearT = -c / b;
     if (linearT > 0.005) t = linearT;
   }
-  t = clamp(t, 0, 5.0);
 
+  t = clamp(t, 0, 5.0);
   return {
-    x: targetPos.x + relVel.x * t,
-    y: targetPos.y + relVel.y * t,
-    z: targetPos.z + relVel.z * t,
+    x: targetPos.x + vx * t,
+    y: targetPos.y + vy * t,
+    z: targetPos.z + vz * t,
   };
 }
 
+/**
+ * Selects the highest-priority living target using range weighted by forward boresight cone.
+ * Computes the ship's world forward vector (`-Z` local) directly from the quaternion without allocations.
+ */
 export function getNearestActiveTarget(
   shipTruePos: DoubleVector3,
   shipOrientation: Quat,
   targets: TargetDrone[]
 ): TargetDrone | null {
-  const shipForwardWorld = rotateVec3ByQuat({ x: 0, y: 0, z: -1 }, shipOrientation);
+  const qx = shipOrientation.x;
+  const qy = shipOrientation.y;
+  const qz = shipOrientation.z;
+  const qw = shipOrientation.w;
+  // Rotating local forward (0, 0, -1) by q simplifies to these 3 terms
+  const fwdX = -2 * (qx * qz + qw * qy);
+  const fwdY = -2 * (qy * qz - qw * qx);
+  const fwdZ = -(1 - 2 * (qx * qx + qy * qy));
+
   let bestTarget: TargetDrone | null = null;
   let bestScore = Infinity;
 
-  for (const t of targets) {
-    if (t.destroyed) continue;
-    const toTarget = subVec3(t.worldPosition, shipTruePos);
-    const dist = lengthVec3(toTarget);
-    if (dist < 1) continue;
-    const dir = scaleVec3(toTarget, 1 / dist);
-    const forwardDot = dotVec3(shipForwardWorld, dir);
+  for (let i = 0; i < targets.length; i++) {
+    const target = targets[i];
+    if (target.destroyed) continue;
+    const dx = target.worldPosition.x - shipTruePos.x;
+    const dy = target.worldPosition.y - shipTruePos.y;
+    const dz = target.worldPosition.z - shipTruePos.z;
+    const distSq = dx * dx + dy * dy + dz * dz;
+    if (distSq < 1) continue;
+    const dist = Math.sqrt(distSq);
+    const forwardDot = (fwdX * dx + fwdY * dy + fwdZ * dz) / dist;
     const score = dist * (forwardDot > 0.2 ? 0.65 : 1.35);
     if (score < bestScore) {
       bestScore = score;
-      bestTarget = t;
+      bestTarget = target;
     }
   }
   return bestTarget;
@@ -271,6 +320,56 @@ function stepAngularToward(current: number, target: number, maxStep: number): nu
   while (diff > Math.PI) diff -= Math.PI * 2;
   while (diff < -Math.PI) diff += Math.PI * 2;
   return current + clamp(diff, -maxStep, maxStep);
+}
+
+function findInactiveProjectileSlot(projectiles: ProjectileBolt[]): ProjectileBolt | null {
+  for (let i = 0; i < projectiles.length; i++) {
+    if (!projectiles[i].active) return projectiles[i];
+  }
+  return null;
+}
+
+function findActiveTargetById(targets: TargetDrone[], id: number): TargetDrone | null {
+  for (let i = 0; i < targets.length; i++) {
+    const target = targets[i];
+    if (target.id === id && !target.destroyed) return target;
+  }
+  return null;
+}
+
+function spawnPdcRound(
+  slot: ProjectileBolt,
+  turretWorldPos: DoubleVector3,
+  yawRad: number,
+  pitchRad: number,
+  shipOrientation: Quat,
+  shipVelWorld: Vec3
+): void {
+  const cosP = Math.cos(pitchRad);
+  const localAimDir = normalizeVec3({
+    x: -Math.sin(yawRad) * cosP,
+    y: Math.sin(pitchRad),
+    z: -Math.cos(yawRad) * cosP,
+  });
+  const worldAimDir = rotateVec3ByQuat(localAimDir, shipOrientation);
+  const spawnX = turretWorldPos.x + worldAimDir.x * PDC_MUZZLE_OFFSET_M;
+  const spawnY = turretWorldPos.y + worldAimDir.y * PDC_MUZZLE_OFFSET_M;
+  const spawnZ = turretWorldPos.z + worldAimDir.z * PDC_MUZZLE_OFFSET_M;
+
+  slot.active = true;
+  slot.kind = 'pdc';
+  slot.damage = PDC_DAMAGE;
+  slot.targetId = null;
+  slot.worldPosition.x = spawnX;
+  slot.worldPosition.y = spawnY;
+  slot.worldPosition.z = spawnZ;
+  slot.prevWorldPosition.x = spawnX;
+  slot.prevWorldPosition.y = spawnY;
+  slot.prevWorldPosition.z = spawnZ;
+  slot.velocityWorld.x = shipVelWorld.x + worldAimDir.x * TURRET_MUZZLE_SPEED_MPS;
+  slot.velocityWorld.y = shipVelWorld.y + worldAimDir.y * TURRET_MUZZLE_SPEED_MPS;
+  slot.velocityWorld.z = shipVelWorld.z + worldAimDir.z * TURRET_MUZZLE_SPEED_MPS;
+  slot.lifeRemainingSec = PDC_LIFETIME_SEC;
 }
 
 /**
@@ -304,7 +403,9 @@ export function stepCombatSimulation(
   };
 
   // 1. Update Target Drones (orbital patrol + KO dissolve timers)
-  for (const t of targets) {
+  const invDt = 1 / dt;
+  for (let i = 0; i < targets.length; i++) {
+    const t = targets[i];
     if (t.hitFlashTimerSec > 0) {
       t.hitFlashTimerSec = Math.max(0, t.hitFlashTimerSec - dt);
     }
@@ -320,16 +421,16 @@ export function stepCombatSimulation(
       const nx = t.basePosition.x + Math.cos(ang) * t.orbitRadiusM;
       const ny = t.basePosition.y + Math.sin(ang * 0.7) * (t.orbitRadiusM * 0.35);
       const nz = t.basePosition.z + Math.sin(ang) * (t.orbitRadiusM * 0.4);
-      t.velocityWorld = {
-        x: (nx - t.worldPosition.x) / dt,
-        y: (ny - t.worldPosition.y) / dt,
-        z: (nz - t.worldPosition.z) / dt,
-      };
+      t.velocityWorld.x = (nx - t.worldPosition.x) * invDt;
+      t.velocityWorld.y = (ny - t.worldPosition.y) * invDt;
+      t.velocityWorld.z = (nz - t.worldPosition.z) * invDt;
       t.worldPosition.x = nx;
       t.worldPosition.y = ny;
       t.worldPosition.z = nz;
     } else {
-      t.velocityWorld = { x: 0, y: 0, z: 0 };
+      t.velocityWorld.x = 0;
+      t.velocityWorld.y = 0;
+      t.velocityWorld.z = 0;
     }
   }
 
@@ -370,32 +471,23 @@ export function stepCombatSimulation(
     }
   }
 
-  const dorsalDesiredDir: Vec3 = {
-    x: desiredDirLocal.x,
-    y: clamp(desiredDirLocal.y, -0.06, 0.92),
-    z: desiredDirLocal.z,
-  };
-  const ventralDesiredDir: Vec3 = {
-    x: desiredDirLocal.x,
-    y: clamp(desiredDirLocal.y, -0.92, 0.06),
-    z: desiredDirLocal.z,
-  };
-
-  const dorsalTargetYaw = Math.atan2(-dorsalDesiredDir.x, -dorsalDesiredDir.z);
-  const dorsalTargetPitch = clamp(
-    Math.atan2(dorsalDesiredDir.y, Math.max(0.01, Math.hypot(dorsalDesiredDir.x, dorsalDesiredDir.z))),
-    -0.08,
-    1.15
-  );
-  const ventralTargetYaw = Math.atan2(-ventralDesiredDir.x, -ventralDesiredDir.z);
-  const ventralTargetPitch = clamp(
-    Math.atan2(ventralDesiredDir.y, Math.max(0.01, Math.hypot(ventralDesiredDir.x, ventralDesiredDir.z))),
-    -1.15,
-    0.08
+  const dorsalDesiredY = clamp(desiredDirLocal.y, -0.06, 0.92);
+  const ventralDesiredY = clamp(desiredDirLocal.y, -0.92, 0.06);
+  const planarAimLen = Math.max(
+    0.01,
+    Math.sqrt(desiredDirLocal.x * desiredDirLocal.x + desiredDirLocal.z * desiredDirLocal.z)
   );
 
-  // Turret slew slows down above 4.5G
-  const gPenalty = pilotGMag > 4.5 ? clamp(1 - (pilotGMag - 4.5) * 0.14, 0.25, 1) : 1;
+  const dorsalTargetYaw = Math.atan2(-desiredDirLocal.x, -desiredDirLocal.z);
+  const dorsalTargetPitch = clamp(Math.atan2(dorsalDesiredY, planarAimLen), -0.08, 1.15);
+  const ventralTargetYaw = dorsalTargetYaw;
+  const ventralTargetPitch = clamp(Math.atan2(ventralDesiredY, planarAimLen), -1.15, 0.08);
+
+  // Turret slew servos lose speed under sustained high-G loads (>4.5 G)
+  const gPenalty =
+    pilotGMag > TURRET_G_PENALTY_THRESHOLD_G
+      ? clamp(1 - (pilotGMag - TURRET_G_PENALTY_THRESHOLD_G) * TURRET_G_PENALTY_SLOPE, 0.25, 1)
+      : 1;
   const maxStep = TURRET_BASE_SLEW_RAD_S * gPenalty * dt;
 
   turret.yawRad = stepAngularToward(turret.yawRad, dorsalTargetYaw, maxStep);
@@ -403,7 +495,7 @@ export function stepCombatSimulation(
   turret.ventralYawRad = stepAngularToward(turret.ventralYawRad, ventralTargetYaw, maxStep);
   turret.ventralPitchRad += clamp(ventralTargetPitch - turret.ventralPitchRad, -maxStep, maxStep);
 
-  // Decrement timers
+  // Decrement weapon cooldowns and flash timers
   turret.cooldownSec = Math.max(0, turret.cooldownSec - dt);
   turret.cannonCooldownSec = Math.max(0, turret.cannonCooldownSec - dt);
   turret.rocketCooldownSec = Math.max(0, turret.rocketCooldownSec - dt);
@@ -415,86 +507,71 @@ export function stepCombatSimulation(
 
   // 3A. Fire Dorsal & Ventral 40mm PDS Turrets (hemisphere-selected or dual near horizon)
   if (fireRequested && turret.cooldownSec <= 0) {
-    const dorsalEngaged = desiredDirLocal.y >= -0.09;
-    const ventralEngaged = desiredDirLocal.y <= 0.09;
     let firedAnyPdc = false;
-
-    if (dorsalEngaged) {
-      const slot = projectiles.find((p) => !p.active);
+    if (desiredDirLocal.y >= -0.09) {
+      const slot = findInactiveProjectileSlot(projectiles);
       if (slot) {
-        const cosP = Math.cos(turret.pitchRad);
-        const localAimDir = normalizeVec3({
-          x: -Math.sin(turret.yawRad) * cosP,
-          y: Math.sin(turret.pitchRad),
-          z: -Math.cos(turret.yawRad) * cosP,
-        });
-        const worldAimDir = rotateVec3ByQuat(localAimDir, shipOrientation);
-        slot.active = true;
-        slot.kind = 'pdc';
-        slot.damage = 35;
-        slot.targetId = null;
-        slot.worldPosition = addVec3(dorsalWorldPos, scaleVec3(worldAimDir, 1.5));
-        slot.prevWorldPosition = { ...slot.worldPosition };
-        slot.velocityWorld = addVec3(shipVelWorld, scaleVec3(worldAimDir, TURRET_MUZZLE_SPEED_MPS));
-        slot.lifeRemainingSec = 3.2;
-        turret.muzzleFlashTimerSec = 0.055;
+        spawnPdcRound(slot, dorsalWorldPos, turret.yawRad, turret.pitchRad, shipOrientation, shipVelWorld);
+        turret.muzzleFlashTimerSec = PDC_FLASH_SEC;
         turret.shotsFired += 1;
         firedAnyPdc = true;
       }
     }
-
-    if (ventralEngaged) {
-      const slot = projectiles.find((p) => !p.active);
+    if (desiredDirLocal.y <= 0.09) {
+      const slot = findInactiveProjectileSlot(projectiles);
       if (slot) {
-        const cosP = Math.cos(turret.ventralPitchRad);
-        const localAimDir = normalizeVec3({
-          x: -Math.sin(turret.ventralYawRad) * cosP,
-          y: Math.sin(turret.ventralPitchRad),
-          z: -Math.cos(turret.ventralYawRad) * cosP,
-        });
-        const worldAimDir = rotateVec3ByQuat(localAimDir, shipOrientation);
-        slot.active = true;
-        slot.kind = 'pdc';
-        slot.damage = 35;
-        slot.targetId = null;
-        slot.worldPosition = addVec3(ventralWorldPos, scaleVec3(worldAimDir, 1.5));
-        slot.prevWorldPosition = { ...slot.worldPosition };
-        slot.velocityWorld = addVec3(shipVelWorld, scaleVec3(worldAimDir, TURRET_MUZZLE_SPEED_MPS));
-        slot.lifeRemainingSec = 3.2;
-        turret.ventralMuzzleFlashTimerSec = 0.055;
+        spawnPdcRound(
+          slot,
+          ventralWorldPos,
+          turret.ventralYawRad,
+          turret.ventralPitchRad,
+          shipOrientation,
+          shipVelWorld
+        );
+        turret.ventralMuzzleFlashTimerSec = PDC_FLASH_SEC;
         turret.shotsFired += 1;
         firedAnyPdc = true;
       }
     }
-
     if (firedAnyPdc) {
       turret.cooldownSec = TURRET_FIRE_INTERVAL_SEC;
       evt.fired = true;
     }
   }
 
-  // 3B. Fire Twin Fixed Bow Railgun Cannons (from Port & Starboard nose muzzles along -Z boresight)
+  // 3B. Fire Twin Fixed Bow Railgun Cannons along -Z boresight
   if (fireCannonsRequested && turret.cannonCooldownSec <= 0) {
     const forwardWorld = rotateVec3ByQuat({ x: 0, y: 0, z: -1 }, shipOrientation);
     let spawned = 0;
-    for (const muzzleX of [-0.46, 0.46]) {
-      const slot = projectiles.find((p) => !p.active);
+    for (let i = 0; i < BOW_CANNON_MUZZLE_X_OFFSETS.length; i++) {
+      const slot = findInactiveProjectileSlot(projectiles);
       if (!slot) break;
-      const muzzleLocal: Vec3 = { x: muzzleX, y: -0.22, z: -9.6 };
-      const muzzleWorld = addVec3(shipTruePos, rotateVec3ByQuat(muzzleLocal, shipOrientation));
+      const offsetWorld = rotateVec3ByQuat(
+        { x: BOW_CANNON_MUZZLE_X_OFFSETS[i], y: -0.22, z: -9.6 },
+        shipOrientation
+      );
+      const mx = shipTruePos.x + offsetWorld.x;
+      const my = shipTruePos.y + offsetWorld.y;
+      const mz = shipTruePos.z + offsetWorld.z;
       slot.active = true;
       slot.kind = 'cannon';
-      slot.damage = 75;
+      slot.damage = CANNON_DAMAGE;
       slot.targetId = null;
-      slot.worldPosition = muzzleWorld;
-      slot.prevWorldPosition = { ...muzzleWorld };
-      slot.velocityWorld = addVec3(shipVelWorld, scaleVec3(forwardWorld, CANNON_MUZZLE_SPEED_MPS));
-      slot.lifeRemainingSec = 2.6;
+      slot.worldPosition.x = mx;
+      slot.worldPosition.y = my;
+      slot.worldPosition.z = mz;
+      slot.prevWorldPosition.x = mx;
+      slot.prevWorldPosition.y = my;
+      slot.prevWorldPosition.z = mz;
+      slot.velocityWorld.x = shipVelWorld.x + forwardWorld.x * CANNON_MUZZLE_SPEED_MPS;
+      slot.velocityWorld.y = shipVelWorld.y + forwardWorld.y * CANNON_MUZZLE_SPEED_MPS;
+      slot.velocityWorld.z = shipVelWorld.z + forwardWorld.z * CANNON_MUZZLE_SPEED_MPS;
+      slot.lifeRemainingSec = CANNON_LIFETIME_SEC;
       spawned++;
     }
     if (spawned > 0) {
       turret.cannonCooldownSec = CANNON_FIRE_INTERVAL_SEC;
-      turret.cannonFlashTimerSec = 0.11;
+      turret.cannonFlashTimerSec = CANNON_FLASH_SEC;
       turret.cannonsFired += spawned;
       evt.firedCannon = true;
     }
@@ -502,41 +579,48 @@ export function stepCombatSimulation(
 
   // 3C. Fire Guided Micro-Rocket Salvo from Forward VLS Cheek Cells
   if (fireRocketsRequested && turret.rocketCooldownSec <= 0) {
-    const vlsOffsets: Vec3[] = [
-      { x: -1.24, y: 0.68, z: -2.4 },
-      { x: 1.24, y: 0.68, z: -2.4 },
-    ];
     let launched = 0;
-    for (const podLocal of vlsOffsets) {
-      const slot = projectiles.find((p) => !p.active);
+    for (let i = 0; i < VLS_POD_OFFSETS_LOCAL.length; i++) {
+      const slot = findInactiveProjectileSlot(projectiles);
       if (!slot) break;
+      const podLocal = VLS_POD_OFFSETS_LOCAL[i];
       const ejectLocal = normalizeVec3({
         x: podLocal.x < 0 ? -0.26 : 0.26,
         y: 0.16,
         z: -1.0,
       });
       const ejectWorld = rotateVec3ByQuat(ejectLocal, shipOrientation);
-      const podWorld = addVec3(shipTruePos, rotateVec3ByQuat(podLocal, shipOrientation));
+      const podOffsetWorld = rotateVec3ByQuat(podLocal, shipOrientation);
+      const px = shipTruePos.x + podOffsetWorld.x;
+      const py = shipTruePos.y + podOffsetWorld.y;
+      const pz = shipTruePos.z + podOffsetWorld.z;
       slot.active = true;
       slot.kind = 'rocket';
-      slot.damage = 95;
+      slot.damage = ROCKET_DAMAGE;
       slot.targetId = activeLock ? activeLock.id : null;
-      slot.worldPosition = podWorld;
-      slot.prevWorldPosition = { ...podWorld };
-      slot.velocityWorld = addVec3(shipVelWorld, scaleVec3(ejectWorld, ROCKET_BASE_SPEED_MPS));
-      slot.lifeRemainingSec = 5.5;
+      slot.worldPosition.x = px;
+      slot.worldPosition.y = py;
+      slot.worldPosition.z = pz;
+      slot.prevWorldPosition.x = px;
+      slot.prevWorldPosition.y = py;
+      slot.prevWorldPosition.z = pz;
+      slot.velocityWorld.x = shipVelWorld.x + ejectWorld.x * ROCKET_BASE_SPEED_MPS;
+      slot.velocityWorld.y = shipVelWorld.y + ejectWorld.y * ROCKET_BASE_SPEED_MPS;
+      slot.velocityWorld.z = shipVelWorld.z + ejectWorld.z * ROCKET_BASE_SPEED_MPS;
+      slot.lifeRemainingSec = ROCKET_LIFETIME_SEC;
       launched++;
     }
     if (launched > 0) {
       turret.rocketCooldownSec = ROCKET_FIRE_INTERVAL_SEC;
-      turret.rocketFlashTimerSec = 0.18;
+      turret.rocketFlashTimerSec = ROCKET_FLASH_SEC;
       turret.rocketsFired += launched;
       evt.firedRocket = true;
     }
   }
 
-  // 4. Advance Active Projectiles (including ProNav-style guidance on Rockets) + Swept Segment Hit Detection
-  for (const p of projectiles) {
+  // 4. Advance Active Projectiles (with ProNav-style guidance on Rockets) + Swept Segment Hit Detection
+  for (let i = 0; i < projectiles.length; i++) {
+    const p = projectiles[i];
     if (!p.active) continue;
     p.lifeRemainingSec -= dt;
     if (p.lifeRemainingSec <= 0) {
@@ -544,62 +628,82 @@ export function stepCombatSimulation(
       continue;
     }
 
-    // Guided micro-rocket steering toward locked/lead target
     if (p.kind === 'rocket') {
       const guidedTarget =
-        (p.targetId !== null
-          ? targets.find((t) => t.id === p.targetId && !t.destroyed)
-          : undefined) ?? getNearestActiveTarget(p.worldPosition, shipOrientation, targets);
+        (p.targetId !== null ? findActiveTargetById(targets, p.targetId) : null) ??
+        getNearestActiveTarget(p.worldPosition, shipOrientation, targets);
       if (guidedTarget) {
         const leadPt = solveBallisticLeadPoint(
           p.worldPosition,
           { x: 0, y: 0, z: 0 },
           guidedTarget.worldPosition,
           guidedTarget.velocityWorld,
-          ROCKET_BASE_SPEED_MPS + 140
+          ROCKET_BASE_SPEED_MPS + ROCKET_LEAD_SPEED_BIAS_MPS
         );
-        const desiredDir = normalizeVec3(subVec3(leadPt, p.worldPosition));
-        const speedNow = Math.min(540, Math.max(ROCKET_BASE_SPEED_MPS, lengthVec3(p.velocityWorld) + 180 * dt));
-        const currDir = normalizeVec3(p.velocityWorld);
-        const steerBlend = clamp(dt * 4.5, 0, 1);
-        const nextDir = normalizeVec3({
-          x: currDir.x + (desiredDir.x - currDir.x) * steerBlend,
-          y: currDir.y + (desiredDir.y - currDir.y) * steerBlend,
-          z: currDir.z + (desiredDir.z - currDir.z) * steerBlend,
+        const desiredDir = normalizeVec3({
+          x: leadPt.x - p.worldPosition.x,
+          y: leadPt.y - p.worldPosition.y,
+          z: leadPt.z - p.worldPosition.z,
         });
-        p.velocityWorld = scaleVec3(nextDir, speedNow);
+        const currSpeed = lengthVec3(p.velocityWorld);
+        const nextSpeed = Math.min(
+          ROCKET_MAX_SPEED_MPS,
+          Math.max(ROCKET_BASE_SPEED_MPS, currSpeed + ROCKET_ACCEL_MPS2 * dt)
+        );
+        const invCurr = currSpeed > 1e-6 ? 1 / currSpeed : 0;
+        const steerBlend = clamp(dt * ROCKET_STEER_GAIN, 0, 1);
+        const bx = p.velocityWorld.x * invCurr + (desiredDir.x - p.velocityWorld.x * invCurr) * steerBlend;
+        const by = p.velocityWorld.y * invCurr + (desiredDir.y - p.velocityWorld.y * invCurr) * steerBlend;
+        const bz = p.velocityWorld.z * invCurr + (desiredDir.z - p.velocityWorld.z * invCurr) * steerBlend;
+        const bLen = Math.sqrt(bx * bx + by * by + bz * bz);
+        if (bLen > 1e-6) {
+          const scale = nextSpeed / bLen;
+          p.velocityWorld.x = bx * scale;
+          p.velocityWorld.y = by * scale;
+          p.velocityWorld.z = bz * scale;
+        }
       }
     }
 
-    p.prevWorldPosition = { ...p.worldPosition };
-    p.worldPosition = addVec3(p.worldPosition, scaleVec3(p.velocityWorld, dt));
+    p.prevWorldPosition.x = p.worldPosition.x;
+    p.prevWorldPosition.y = p.worldPosition.y;
+    p.prevWorldPosition.z = p.worldPosition.z;
+    p.worldPosition.x += p.velocityWorld.x * dt;
+    p.worldPosition.y += p.velocityWorld.y * dt;
+    p.worldPosition.z += p.velocityWorld.z * dt;
 
-    for (const target of targets) {
+    const radiusPadding = p.kind === 'rocket' ? ROCKET_PROXIMITY_RADIUS_M : KINETIC_HIT_PADDING_M;
+    for (let j = 0; j < targets.length; j++) {
+      const target = targets[j];
       if (target.destroyed) continue;
       const distSq = segmentToPointDistSq(
         p.prevWorldPosition,
         p.worldPosition,
         target.worldPosition
       );
-      const hitRadius = target.radiusMeters + (p.kind === 'rocket' ? 2.2 : 0.7);
+      const hitRadius = target.radiusMeters + radiusPadding;
       if (distSq <= hitRadius * hitRadius) {
         p.active = false;
         target.hp = Math.max(0, target.hp - p.damage);
-        target.hitFlashTimerSec = 0.08;
+        target.hitFlashTimerSec = TARGET_HIT_FLASH_SEC;
         turret.hitsScored += 1;
-        evt.hitPositionWorld = { ...target.worldPosition };
+        evt.hitPositionWorld = {
+          x: target.worldPosition.x,
+          y: target.worldPosition.y,
+          z: target.worldPosition.z,
+        };
 
         const weaponTag =
           p.kind === 'cannon' ? 'Rail Hit' : p.kind === 'rocket' ? 'Rocket Impact' : 'PDS Pen';
         if (target.hp <= 0) {
           target.destroyed = true;
-          target.koTimerSec = 0.4;
+          target.koTimerSec = TARGET_KO_DISSOLVE_SEC;
           turret.lastHitLabel = `Destroyed ${target.name} (${weaponTag})`;
           evt.targetDestroyed = true;
         } else {
           turret.lastHitLabel = `${weaponTag} · ${target.name} (${target.hp} HP)`;
         }
-        turret.lastHitTimerSec = 1.6;
+        turret.lastHitTimerSec = HIT_LABEL_HOLD_SEC;
         break;
       }
     }

@@ -83,6 +83,29 @@ export const RadarMinimap: React.FC<RadarMinimapProps> = ({ blips, rangeKm = 2.5
             );
           }
 
+          if (b.kind === 'obstacle') {
+            return (
+              <g key={b.id} transform={`translate(${sx.toFixed(1)}, ${sy.toFixed(1)})`}>
+                <circle
+                  cx="0"
+                  cy="0"
+                  r={b.outOfRange ? 2.0 : 3.2}
+                  fill="#64748b"
+                  opacity={b.outOfRange ? 0.35 : 0.6}
+                />
+              </g>
+            );
+          }
+
+          if (b.kind === 'missile') {
+            return (
+              <g key={b.id} transform={`translate(${sx.toFixed(1)}, ${sy.toFixed(1)})`}>
+                <circle cx="0" cy="0" r="4.6" fill="none" stroke="#fb7185" strokeWidth="1" opacity="0.85" />
+                <polygon points="0,-2.8 2.8,0 0,2.8 -2.8,0" fill="#fef08a" />
+              </g>
+            );
+          }
+
           // Enemy target blip
           return (
             <g key={b.id} transform={`translate(${sx.toFixed(1)}, ${sy.toFixed(1)})`}>
@@ -105,10 +128,14 @@ export const RadarMinimap: React.FC<RadarMinimapProps> = ({ blips, rangeKm = 2.5
         <polygon points={`${center},${center - 5} ${center + 3.8},${center + 4} ${center},${center + 1.8} ${center - 3.8},${center + 4}`} fill="#f8fafc" />
       </svg>
 
-      <div className="mt-1 flex items-center gap-2.5 text-[9px] font-mono-tabular text-slate-400">
+      <div className="mt-1 flex items-center gap-2 text-[9px] font-mono-tabular text-slate-400">
         <span className="flex items-center gap-1">
           <span className="inline-block h-1.5 w-1.5 rotate-45 bg-red-400" />
           Enemy
+        </span>
+        <span className="flex items-center gap-1">
+          <span className="inline-block h-1.5 w-1.5 rounded-full bg-amber-300" />
+          Torp
         </span>
         <span className="flex items-center gap-1">
           <span className="inline-block h-1.5 w-1.5 rounded-full bg-emerald-400" />

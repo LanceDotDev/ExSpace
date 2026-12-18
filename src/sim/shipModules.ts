@@ -1,4 +1,4 @@
-import { Vec3, scaleVec3, addVec3, subVec3 } from './mathTypes';
+import type { Vec3 } from './mathTypes';
 
 export interface ModuleMassElement {
   id: string;
@@ -30,6 +30,10 @@ export interface MainDriveData {
   dryMassKg: number;
   nominalThrustN: number;
   overburnThrustN: number;
+  nominalStartG: number;
+  nominalPeakG: number;
+  nominalRampSeconds: number;
+  overburnG: number;
   nominalBurnRateKgPerSec: number;
   overburnRateKgPerSec: number;
   localOffset: Vec3;
@@ -98,19 +102,23 @@ export const DEFAULT_CORVETTE_CONFIG: CorvetteConfig = {
     id: 'drive_epstein_mk1',
     displayName: 'Stern Concentric Fusion Burner & 4 Strakes',
     dryMassKg: 5800,
-    nominalThrustN: 1650000,
-    overburnThrustN: 4200000,
-    nominalBurnRateKgPerSec: 18,
-    overburnRateKgPerSec: 46,
+    nominalThrustN: 1267019, // 2.0 G at full 64.6 t launch mass
+    overburnThrustN: 3167548, // 5.0 G at full 64.6 t launch mass
+    nominalStartG: 0.5,
+    nominalPeakG: 2.0,
+    nominalRampSeconds: 4.0,
+    overburnG: 5.0,
+    nominalBurnRateKgPerSec: 11,
+    overburnRateKgPerSec: 27,
     localOffset: { x: 0, y: 0, z: 7.1 },
   },
   rcs: {
     id: 'rcs_cold_gas_quad',
     displayName: 'Bow Cheek, Outrigger & Stern Quad RCS Jets',
     dryMassKg: 2600,
-    translationThrustN: 420000,
-    angularTorqueNm: { x: 240000, y: 240000, z: 195000 },
-    burnRateKgPerSec: 4.5,
+    translationThrustN: 1350000,
+    angularTorqueNm: { x: 1850000, y: 1850000, z: 680000 },
+    burnRateKgPerSec: 5.2,
   },
   propellantTank: {
     id: 'tank_deuterium_aft',
@@ -125,9 +133,9 @@ export const DEFAULT_CORVETTE_CONFIG: CorvetteConfig = {
     displayName: 'Armored Bow CIC Crash Couch',
     dryMassKg: 500,
     localOffset: { x: 0, y: 0.15, z: -6.4 },
-    sustainedSafeG: 4.5,
-    criticalG: 7.5,
-    gLocThresholdG: 10.5,
+    sustainedSafeG: 3.8,
+    criticalG: 6.5,
+    gLocThresholdG: 9.8,
   },
   modules: [
     {
@@ -301,63 +309,83 @@ export const DEFAULT_CORVETTE_CONFIG: CorvetteConfig = {
   ],
 };
 
-function boxInertiaDiag(massKg: number, halfExtents: Vec3): Vec3 {
+/**
+ * Computes the minimum principal diagonal inertia `(Ixx, Iyy, Izz)` of a uniform
+ * solid box of mass `massKg` and half-extents `halfExtents` around its own center.
+ */
+function calculateBoxInertiaDiagonal(massKg: number, halfExtents: Vec3): Vec3 {
   const wx = halfExtents.x * 2;
   const wy = halfExtents.y * 2;
   const wz = halfExtents.z * 2;
-  const k = massKg / 12;
+  const factor = massKg / 12;
   return {
-    x: k * (wy * wy + wz * wz),
-    y: k * (wx * wx + wz * wz),
-    z: k * (wx * wx + wy * wy),
+    x: factor * (wy * wy + wz * wz),
+    y: factor * (wx * wx + wz * wz),
+    z: factor * (wx * wx + wy * wy),
   };
 }
 
 /**
- * Computes runtime total mass m(t), Center of Mass (CoM), and diagonal inertia tensor
- * using the Parallel Axis Theorem relative to CoM(t).
- * Mirrors Unity ShipMassInertiaCalculator.cs.
+ * Computes runtime total mass `m(t)`, Center of Mass (`CoM`), and diagonal inertia
+ * tensor using the Parallel Axis Theorem relative to `CoM(t)`.
+ * Uses two allocation-free scalar passes to avoid per-tick wrapper/vector garbage.
+ * Mirrors Unity `ShipMassInertiaCalculator.cs`.
  */
 export function calculateShipMassProperties(
   config: CorvetteConfig,
   propellantMassKg: number
 ): MassInertiaSnapshot {
   const clampedProp = Math.max(0, Math.min(config.propellantTank.maxPropellantKg, propellantMassKg));
+  const tankId = config.propellantTank.id;
+  const modules = config.modules;
+  const count = modules.length;
+
   let dryMassKg = 0;
   let totalMassKg = 0;
-  let weightedPos: Vec3 = { x: 0, y: 0, z: 0 };
+  let weightedX = 0;
+  let weightedY = 0;
+  let weightedZ = 0;
   let totalCombatValue = 0;
 
-  const elements = config.modules.map((mod) => {
-    const extraProp = mod.id === config.propellantTank.id ? clampedProp : 0;
-    const m = mod.dryMassKg + extraProp;
+  // Pass 1: Total mass, combat value, and mass-weighted position sum for CoM
+  for (let i = 0; i < count; i++) {
+    const mod = modules[i];
+    const moduleMassKg = mod.id === tankId ? mod.dryMassKg + clampedProp : mod.dryMassKg;
     dryMassKg += mod.dryMassKg;
-    totalMassKg += m;
-    weightedPos = addVec3(weightedPos, scaleVec3(mod.localOffset, m));
+    totalMassKg += moduleMassKg;
+    weightedX += mod.localOffset.x * moduleMassKg;
+    weightedY += mod.localOffset.y * moduleMassKg;
+    weightedZ += mod.localOffset.z * moduleMassKg;
     totalCombatValue += mod.combatValue;
-    return { mod, m };
-  });
+  }
 
-  const com = totalMassKg > 0 ? scaleVec3(weightedPos, 1 / totalMassKg) : { x: 0, y: 0, z: 0 };
+  const invMass = totalMassKg > 0 ? 1 / totalMassKg : 0;
+  const comX = weightedX * invMass;
+  const comY = weightedY * invMass;
+  const comZ = weightedZ * invMass;
 
+  // Pass 2: Sum each module's own box inertia + parallel-axis offset m * d_perp^2
   let ixx = 0;
   let iyy = 0;
   let izz = 0;
 
-  for (const { mod, m } of elements) {
-    const localI = boxInertiaDiag(m, mod.halfExtents);
-    const d = subVec3(mod.localOffset, com);
-    // Parallel axis theorem: I_about_com = I_local + m * (d_perp^2)
-    ixx += localI.x + m * (d.y * d.y + d.z * d.z);
-    iyy += localI.y + m * (d.x * d.x + d.z * d.z);
-    izz += localI.z + m * (d.x * d.x + d.y * d.y);
+  for (let i = 0; i < count; i++) {
+    const mod = modules[i];
+    const moduleMassKg = mod.id === tankId ? mod.dryMassKg + clampedProp : mod.dryMassKg;
+    const localI = calculateBoxInertiaDiagonal(moduleMassKg, mod.halfExtents);
+    const dx = mod.localOffset.x - comX;
+    const dy = mod.localOffset.y - comY;
+    const dz = mod.localOffset.z - comZ;
+    ixx += localI.x + moduleMassKg * (dy * dy + dz * dz);
+    iyy += localI.y + moduleMassKg * (dx * dx + dz * dz);
+    izz += localI.z + moduleMassKg * (dx * dx + dy * dy);
   }
 
   return {
     totalMassKg,
     dryMassKg,
     propellantMassKg: clampedProp,
-    centerOfMassLocal: com,
+    centerOfMassLocal: { x: comX, y: comY, z: comZ },
     inertiaTensorDiag: {
       x: Math.max(1000, ixx),
       y: Math.max(1000, iyy),
