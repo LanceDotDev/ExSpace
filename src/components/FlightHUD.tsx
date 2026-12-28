@@ -1,5 +1,5 @@
 import React from 'react';
-import { Eye, Layers, Pause, RotateCcw, Video, Volume2, VolumeX } from 'lucide-react';
+import { Eye, Layers, Pause, RotateCcw, Video, Volume2, VolumeX, Wrench } from 'lucide-react';
 import type { FlightActionsHandle, HudTelemetrySnapshot } from '../scene/FlightSceneCanvas';
 import { RadarMinimap } from './RadarMinimap';
 import { RedAlertOverlay, TacticalWeaponsDisplay } from './RedAlertAndWeaponsUI';
@@ -8,6 +8,7 @@ interface FlightHUDProps {
   telemetry: HudTelemetrySnapshot;
   actionsRef: React.MutableRefObject<FlightActionsHandle | null>;
   onPause: () => void;
+  onOpenShipyard: () => void;
   onOpenBlueprint: () => void;
 }
 
@@ -15,6 +16,7 @@ export const FlightHUD: React.FC<FlightHUDProps> = ({
   telemetry,
   actionsRef,
   onPause,
+  onOpenShipyard,
   onOpenBlueprint,
 }) => {
   const propPct = Math.round(
@@ -158,6 +160,44 @@ export const FlightHUD: React.FC<FlightHUDProps> = ({
               {telemetry.originShifts} ({Math.round(telemetry.localPosDistM)}m)
             </div>
           </div>
+
+          {/* Epstein Drive & RCS Spec Telemetry */}
+          <div className="mt-2.5 border-t border-slate-800/90 pt-2">
+            <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-sky-300">
+              <span>Epstein Drive</span>
+              <span className="font-mono-tabular text-slate-400">{telemetry.epstein.fusionType}</span>
+            </div>
+            <div className="mt-1 grid grid-cols-2 gap-x-2.5 gap-y-0.5 text-[10px] sm:text-[11px]">
+              <div className="text-slate-400">Drive Thrust</div>
+              <div className="text-right font-mono-tabular text-slate-200">
+                {(telemetry.epstein.ratedThrustN / 1_000_000).toFixed(2)} MN
+              </div>
+              <div className="text-slate-400">Dry TWR</div>
+              <div className="text-right font-mono-tabular text-emerald-300">
+                {telemetry.epstein.dryTwr.toFixed(1)}
+              </div>
+              <div className="text-slate-400">Isp</div>
+              <div className="text-right font-mono-tabular text-slate-200">
+                {(telemetry.epstein.specificImpulseSec / 1_000_000).toFixed(2)}M s
+              </div>
+              <div className="text-slate-400">Ve</div>
+              <div className="text-right font-mono-tabular text-slate-200">
+                {(telemetry.epstein.exhaustVelocityMps / 1_000).toLocaleString()} km/s ({telemetry.epstein.exhaustVelocityPctC.toFixed(1)}% c)
+              </div>
+              <div className="text-slate-400">Flow / Pulse</div>
+              <div className="text-right font-mono-tabular text-sky-300">
+                {telemetry.epstein.massFlowKgPerSec.toFixed(2)}/{telemetry.epstein.ratedMassFlowKgPerSec.toFixed(1)} kg/s · {telemetry.epstein.pulseRateHz} Hz
+              </div>
+              <div className="text-slate-400">Jet / Total</div>
+              <div className="text-right font-mono-tabular text-amber-300">
+                {telemetry.epstein.thrustPowerTw.toFixed(1)}/{telemetry.epstein.ratedThrustPowerTw.toFixed(1)} · {telemetry.epstein.totalPowerOutputTw.toFixed(1)} TW
+              </div>
+              <div className="text-slate-400">RCS Nozzle</div>
+              <div className="text-right font-mono-tabular text-slate-200">
+                {telemetry.epstein.rcsPerNozzleN.toLocaleString()} N ({(telemetry.epstein.rcsAxisThrustN / 1000).toFixed(0)} kN/axis)
+              </div>
+            </div>
+          </div>
         </div>
 
         {/* TOP-CENTER OBJECTIVE: Active Gate, Targets & Collectibles Counter */}
@@ -233,6 +273,22 @@ export const FlightHUD: React.FC<FlightHUDProps> = ({
               style={{ backgroundColor: 'rgba(8, 13, 24, 0.8)' }}
             >
               {telemetry.muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+            </button>
+
+            <button
+              type="button"
+              tabIndex={-1}
+              aria-label="Open Modular Shipyard"
+              title="Modular Shipyard"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onOpenShipyard();
+              }}
+              className="flex h-9 w-9 sm:h-10 sm:w-auto items-center justify-center gap-1.5 rounded-md border border-slate-700/80 sm:px-2.5 text-xs font-medium text-sky-200 hover:border-sky-400 hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+              style={{ backgroundColor: 'rgba(8, 13, 24, 0.8)' }}
+            >
+              <Wrench className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Shipyard</span>
             </button>
 
             <button

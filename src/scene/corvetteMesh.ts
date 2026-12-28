@@ -2,12 +2,41 @@ import * as THREE from 'three';
 import type { ActiveThrusterVisuals, FlightSimulationState } from '../sim/flightController';
 import type { ProceduralTextureSet } from './proceduralTextures';
 import { createDeployablePdcAssembly, type DeployablePdcVisual } from './weaponModels';
+import {
+  createEpsteinPlumeGeometry,
+  createEpsteinPlumeMaterial,
+  createExpandingRcsConeGeometry,
+  createRcsVaporPlumeMaterial,
+} from './thrusterShaders';
+
+export interface LiveWeaponAimState {
+  id: string;
+  code: string;
+  label: string;
+  style: 'crosshair' | 'dual_small' | 'flak' | 'diamond' | 'bracket' | 'rail';
+  aimable: boolean;
+  /** World-space point along weapon's current pointing direction */
+  aimWorldX: number;
+  aimWorldY: number;
+  aimWorldZ: number;
+  /** Live world-space muzzle origin for projectile/missile spawning */
+  muzzleWorldX: number;
+  muzzleWorldY: number;
+  muzzleWorldZ: number;
+  active: boolean;
+  firing: boolean;
+  status: 'stowed' | 'ready' | 'tracking' | 'firing' | 'reloading';
+}
 
 export interface CorvetteVisualRig {
   root: THREE.Group;
   setXrayMode: (enabled: boolean) => void;
-  updateVisuals: (state: FlightSimulationState, elapsedSec: number) => void;
+  updateVisuals: (state: FlightSimulationState, elapsedSec: number, applyOrientation?: boolean) => void;
   dispose: () => void;
+  weaponAimStates?: LiveWeaponAimState[];
+  hasGatlingDome?: boolean;
+  hasFlakCannon?: boolean;
+  hasBridgeTurret?: boolean;
 }
 
 interface HullStation {
@@ -205,8 +234,9 @@ export function createCorvetteRig(textures: ProceduralTextureSet): CorvetteVisua
   const wireframeOverlays: THREE.LineSegments[] = [];
 
   const registerOuterPart = (mesh: THREE.Mesh, solidMat: THREE.Material, addWireframe = true) => {
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
+    // Only major structural hull/outrigger meshes cast and receive shadows to cut shadow-pass draw calls
+    mesh.castShadow = addWireframe;
+    mesh.receiveShadow = addWireframe;
     outerShellEntries.push({ mesh, solidMat });
     if (addWireframe) {
       const edges = new THREE.EdgesGeometry(mesh.geometry, 24);
@@ -777,81 +807,80 @@ export function createCorvetteRig(textures: ProceduralTextureSet): CorvetteVisua
   registerOuterPart(chokeMesh, thermalGlowMat, false);
   root.add(chokeMesh);
 
-  // --- 9. MAIN FUSION & AUXILIARY OUTRIGGER BURNER PLUMES ---
+  // --- 9. MAIN EXPANSE EPSTEIN FUSION DRIVE & AUXILIARY OUTRIGGER PLUMES ---
   const plumeGroup = new THREE.Group();
-  plumeGroup.position.set(0, 0, 8.1);
-  const outerPlumeGeo = new THREE.ConeGeometry(0.95, 6.6, 24, 1, true);
-  outerPlumeGeo.rotateX(Math.PI / 2);
-  outerPlumeGeo.translate(0, 0, 3.3);
+  plumeGroup.position.set(0, 0, 8.05);
 
-  const innerCoreGeo = new THREE.ConeGeometry(0.46, 3.8, 20, 1, true);
-  innerCoreGeo.rotateX(Math.PI / 2);
-  innerCoreGeo.translate(0, 0, 1.9);
+  const outerHaloGeo = createEpsteinPlumeGeometry(1.38, 0.32, 9.2, 24, 6);
+  const midPlasmaGeo = createEpsteinPlumeGeometry(1.06, 0.14, 7.2, 22, 6);
+  const innerCoreGeo = createEpsteinPlumeGeometry(0.56, 0.04, 4.9, 18, 5);
 
-  const createPlumeShaderMat = (hexColor: number, baseAlpha: number) =>
-    new THREE.ShaderMaterial({
-      uniforms: {
-        uColor: { value: new THREE.Color(hexColor) },
-        uAlpha: { value: baseAlpha },
-      },
-      vertexShader: `
-        varying vec2 vUv;
-        varying vec3 vNormal;
-        varying vec3 vViewPos;
-        void main() {
-          vUv = uv;
-          vNormal = normalize(normalMatrix * normal);
-          vec4 mv = modelViewMatrix * vec4(position, 1.0);
-          vViewPos = -mv.xyz;
-          gl_Position = projectionMatrix * mv;
-        }
-      `,
-      fragmentShader: `
-        uniform vec3 uColor;
-        uniform float uAlpha;
-        varying vec2 vUv;
-        varying vec3 vNormal;
-        varying vec3 vViewPos;
-        void main() {
-          float axialFade = smoothstep(0.0, 0.72, vUv.y) * smoothstep(1.0, 0.92, vUv.y);
-          float centerGlow = pow(abs(dot(normalize(vNormal), normalize(vViewPos))), 1.1);
-          float alpha = axialFade * (0.35 + 0.65 * centerGlow) * uAlpha;
-          gl_FragColor = vec4(uColor, alpha);
-        }
-      `,
-      transparent: true,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-    });
+  const outerHaloMat = createEpsteinPlumeMaterial({
+    coreColor: 0x7dd3fc,
+    outerColor: 0x2563eb,
+    overburnColor: 0xc4b5fd,
+    baseAlpha: 0.56,
+    diamondCount: 3.5,
+    scrollSpeed: 12,
+    edgePower: 1.32,
+    isInnerCore: false,
+  });
+  const midPlasmaMat = createEpsteinPlumeMaterial({
+    coreColor: 0xe0f2fe,
+    outerColor: 0x38bdf8,
+    overburnColor: 0xffffff,
+    baseAlpha: 0.86,
+    diamondCount: 5.5,
+    scrollSpeed: 18,
+    edgePower: 1.12,
+    isInnerCore: false,
+  });
+  const innerCoreMat = createEpsteinPlumeMaterial({
+    coreColor: 0xffffff,
+    outerColor: 0x93c5fd,
+    overburnColor: 0xffffff,
+    baseAlpha: 1.0,
+    diamondCount: 6.5,
+    scrollSpeed: 24,
+    edgePower: 0.82,
+    isInnerCore: true,
+  });
+  disposables.push(
+    outerHaloGeo,
+    midPlasmaGeo,
+    innerCoreGeo,
+    outerHaloMat,
+    midPlasmaMat,
+    innerCoreMat
+  );
 
-  const outerPlumeMat = createPlumeShaderMat(0x38bdf8, 0.58);
-  const innerCoreMat = createPlumeShaderMat(0xe0f2fe, 0.92);
-  disposables.push(outerPlumeGeo, innerCoreGeo, outerPlumeMat, innerCoreMat);
-
-  const outerPlumeMesh = new THREE.Mesh(outerPlumeGeo, outerPlumeMat);
+  const outerHaloMesh = new THREE.Mesh(outerHaloGeo, outerHaloMat);
+  const midPlasmaMesh = new THREE.Mesh(midPlasmaGeo, midPlasmaMat);
   const innerCoreMesh = new THREE.Mesh(innerCoreGeo, innerCoreMat);
-  plumeGroup.add(outerPlumeMesh, innerCoreMesh);
+  plumeGroup.add(outerHaloMesh, midPlasmaMesh, innerCoreMesh);
   plumeGroup.visible = false;
   root.add(plumeGroup);
 
+  // Subtle dynamic stern plasma illumination light casting blue-white Epstein glow on cowlings & strakes
+  const driveGlowLight = new THREE.PointLight(0x7dd3fc, 0, 26, 1.8);
+  driveGlowLight.position.set(0, 0, 9.2);
+  root.add(driveGlowLight);
+
   // Auxiliary Outrigger Aft Burner Plumes (4 nozzles at ±2.74, ±0.28, z=4.85)
-  const auxPlumeGeo = new THREE.ConeGeometry(0.24, 2.4, 12, 1, true);
-  auxPlumeGeo.rotateX(Math.PI / 2);
-  auxPlumeGeo.translate(0, 0, 1.2);
+  const auxPlumeGeo = createEpsteinPlumeGeometry(0.24, 0.04, 3.1, 14, 3);
   disposables.push(auxPlumeGeo);
   const auxBurnerPlumes: THREE.Mesh[] = [];
   for (const sx of [-2.74, 2.74]) {
     for (const ny of [-0.28, 0.28]) {
-      const m = new THREE.Mesh(auxPlumeGeo, outerPlumeMat);
-      m.position.set(sx, ny, 4.88);
+      const m = new THREE.Mesh(auxPlumeGeo, midPlasmaMat);
+      m.position.set(sx, ny, 4.86);
       m.visible = false;
       root.add(m);
       auxBurnerPlumes.push(m);
     }
   }
 
-  // --- 10. SCULPTED BOW CHEEK DUAL-BARREL RCS PODS & FULL-AXIS JET CONES ---
+  // --- 10. SCULPTED BOW CHEEK DUAL-BARREL RCS PODS & EXPANSE SUPERSONIC VAPOR JETS ---
   const cheekPodGeo = new THREE.ExtrudeGeometry(createOctagonShape(0.24, 0.21, 0.35), {
     depth: 0.92,
     bevelEnabled: true,
@@ -862,17 +891,26 @@ export function createCorvetteRig(textures: ProceduralTextureSet): CorvetteVisua
   cheekPodGeo.translate(0, 0, -0.46);
   const cheekNozGeo = new THREE.CylinderGeometry(0.065, 0.08, 0.34, 8);
   cheekNozGeo.rotateZ(Math.PI / 2);
-  const rcsConeGeo = new THREE.ConeGeometry(0.19, 1.55, 10, 1, true);
-  rcsConeGeo.translate(0, 0.775, 0);
-  const rcsJetMat = new THREE.MeshBasicMaterial({
-    color: 0xbae6fd,
-    transparent: true,
-    opacity: 0.68,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-    side: THREE.DoubleSide,
+  const rcsOuterConeGeo = createExpandingRcsConeGeometry(0.06, 0.42, 2.75, 10);
+  const rcsCoreConeGeo = createExpandingRcsConeGeometry(0.036, 0.17, 1.45, 8);
+  const rcsOuterMat = createRcsVaporPlumeMaterial({
+    coreColor: 0xe0f2fe,
+    vaporColor: 0x7dd3fc,
+    baseAlpha: 0.85,
   });
-  disposables.push(cheekPodGeo, cheekNozGeo, rcsConeGeo, rcsJetMat);
+  const rcsCoreMat = createRcsVaporPlumeMaterial({
+    coreColor: 0xffffff,
+    vaporColor: 0xe0f2fe,
+    baseAlpha: 0.98,
+  });
+  disposables.push(
+    cheekPodGeo,
+    cheekNozGeo,
+    rcsOuterConeGeo,
+    rcsCoreConeGeo,
+    rcsOuterMat,
+    rcsCoreMat
+  );
 
   for (const sx of [-1.36, 1.36]) {
     const cheekPod = new THREE.Mesh(cheekPodGeo, trimArmorMat);
@@ -895,12 +933,15 @@ export function createCorvetteRig(textures: ProceduralTextureSet): CorvetteVisua
   }
 
   const addRcsJetPlume = (pos: [number, number, number], rotEuler: [number, number, number]) => {
-    const m = new THREE.Mesh(rcsConeGeo, rcsJetMat);
-    m.position.set(...pos);
-    m.rotation.set(...rotEuler);
-    m.visible = false;
-    root.add(m);
-    return m;
+    const g = new THREE.Group();
+    g.position.set(...pos);
+    g.rotation.set(...rotEuler);
+    const outer = new THREE.Mesh(rcsOuterConeGeo, rcsOuterMat);
+    const core = new THREE.Mesh(rcsCoreConeGeo, rcsCoreMat);
+    g.add(outer, core);
+    g.visible = false;
+    root.add(g);
+    return g;
   };
 
   const rcsJets = {
@@ -1070,76 +1111,107 @@ export function createCorvetteRig(textures: ProceduralTextureSet): CorvetteVisua
     }
   };
 
-  const updateRcsJetGroup = (jets: THREE.Mesh[], intensity: number, flicker: number) => {
+  const updateRcsJetGroup = (jets: THREE.Object3D[], intensity: number, elapsedSec: number, seed: number) => {
     const clamped = Math.max(0, Math.min(1.4, intensity));
-    const active = clamped > 0.06;
+    const active = clamped > 0.04;
     for (let i = 0; i < jets.length; i++) {
       const jet = jets[i];
       jet.visible = active;
       if (active) {
-        const lenScale = (0.55 + clamped * 0.85) * flicker;
-        const radScale = 0.85 + clamped * 0.35;
+        // Per-nozzle staggered pressure ripple gives authentic Expanse teakettle pulse feel
+        const ripple = 0.88 + 0.24 * Math.sin(elapsedSec * 54 + seed + i * 2.1);
+        const lenScale = (0.68 + clamped * 1.02) * ripple;
+        const radScale = 0.84 + clamped * 0.44;
         jet.scale.set(radScale, lenScale, radScale);
       }
     }
   };
 
-  const updateVisuals = (state: FlightSimulationState, elapsedSec: number) => {
-    root.quaternion.set(
-      state.orientation.x,
-      state.orientation.y,
-      state.orientation.z,
-      state.orientation.w
-    );
+  const updateVisuals = (
+    state: FlightSimulationState,
+    elapsedSec: number,
+    applyOrientation = true
+  ) => {
+    if (applyOrientation) {
+      root.quaternion.set(
+        state.orientation.x,
+        state.orientation.y,
+        state.orientation.z,
+        state.orientation.w
+      );
+    }
 
     const tv: ActiveThrusterVisuals = state.thrusterVisuals;
-    const flicker = 0.92 + 0.16 * Math.sin(elapsedSec * 42);
+    const pulseHz = tv.mainDriveIntensity > 0.04 ? Math.min(200, 10 + Math.min(1.5, tv.mainDriveIntensity) * 126) : 0;
+    const flicker =
+      0.91 +
+      0.09 * Math.sin(elapsedSec * pulseHz * 0.42 * Math.PI * 2) +
+      0.05 * Math.sin(elapsedSec * 48);
+    outerHaloMat.uniforms.uTime.value = elapsedSec;
+    midPlasmaMat.uniforms.uTime.value = elapsedSec;
+    innerCoreMat.uniforms.uTime.value = elapsedSec;
+    rcsOuterMat.uniforms.uTime.value = elapsedSec;
+    rcsCoreMat.uniforms.uTime.value = elapsedSec;
 
     if (tv.mainDriveIntensity > 0.04) {
       plumeGroup.visible = true;
-      const lenScale = (0.45 + tv.mainDriveIntensity * 0.78) * flicker;
-      const radScale = 0.78 + tv.mainDriveIntensity * 0.25;
+      const m = tv.mainDriveIntensity;
+      const overburnFrac = Math.max(0, Math.min(1, (m - 1.0) / 0.5));
+      const lenScale = (0.64 + m * 1.05 + overburnFrac * 0.38) * flicker;
+      const radScale = 0.88 + m * 0.24 + overburnFrac * 0.12;
       plumeGroup.scale.set(radScale, radScale, lenScale);
-      outerPlumeMat.uniforms.uAlpha.value = Math.min(0.75, 0.35 + tv.mainDriveIntensity * 0.3);
-      const isOverburn = tv.mainDriveIntensity > 1.1;
+
+      outerHaloMat.uniforms.uAlpha.value = Math.min(0.76, 0.38 + m * 0.26);
+      midPlasmaMat.uniforms.uAlpha.value = Math.min(0.96, 0.62 + m * 0.28);
+      innerCoreMat.uniforms.uAlpha.value = Math.min(1.0, 0.84 + m * 0.16);
+      outerHaloMat.uniforms.uOverburn.value = overburnFrac;
+      midPlasmaMat.uniforms.uOverburn.value = overburnFrac;
+      innerCoreMat.uniforms.uOverburn.value = overburnFrac;
+
+      driveGlowLight.intensity = (2.4 + m * 4.4 + overburnFrac * 3.0) * flicker;
+      const isOverburn = m > 1.1;
       if (isOverburn !== lastOverburnTint) {
         lastOverburnTint = isOverburn;
-        outerPlumeMat.uniforms.uColor.value.setHex(isOverburn ? 0x93c5fd : 0x38bdf8);
+        driveGlowLight.color.setHex(isOverburn ? 0xe0e7ff : 0x7dd3fc);
       }
-      for (const aux of auxBurnerPlumes) {
+
+      for (let i = 0; i < auxBurnerPlumes.length; i++) {
+        const aux = auxBurnerPlumes[i];
         aux.visible = true;
-        aux.scale.set(radScale, radScale, lenScale * 0.95);
+        const auxFlick = 0.9 + 0.18 * Math.sin(elapsedSec * 52 + i * 1.7);
+        aux.scale.set(radScale * 0.92, radScale * 0.92, lenScale * 0.68 * auxFlick);
       }
     } else {
       plumeGroup.visible = false;
+      driveGlowLight.intensity = 0;
       for (const aux of auxBurnerPlumes) {
         aux.visible = false;
       }
     }
 
     const heat = Math.max(0, Math.min(1, state.hullHeat01));
-    thermalGlowMat.emissiveIntensity = 0.45 + heat * 1.55 + tv.mainDriveIntensity * 0.35;
+    thermalGlowMat.emissiveIntensity = 0.45 + heat * 1.55 + tv.mainDriveIntensity * 0.42;
     const isHot = heat > 0.72;
     if (isHot !== lastHotHeatBand) {
       lastHotHeatBand = isHot;
       thermalGlowMat.emissive.setHex(isHot ? 0xef4444 : 0xd97706);
     }
 
-    updateRcsJetGroup(rcsJets.forward, tv.rcsForward, flicker);
-    updateRcsJetGroup(rcsJets.aft, tv.rcsAft, flicker);
+    updateRcsJetGroup(rcsJets.forward, tv.rcsForward, elapsedSec, 0.0);
+    updateRcsJetGroup(rcsJets.aft, tv.rcsAft, elapsedSec, 1.3);
 
-    updateRcsJetGroup(rcsJets.bowPortOut, tv.rcsLeft + Math.max(0, -tv.rcsYaw) * 0.95, flicker);
-    updateRcsJetGroup(rcsJets.bowStbdOut, tv.rcsRight + Math.max(0, tv.rcsYaw) * 0.95, flicker);
-    updateRcsJetGroup(rcsJets.sternPortOut, tv.rcsLeft + Math.max(0, tv.rcsYaw) * 0.95, flicker);
-    updateRcsJetGroup(rcsJets.sternStbdOut, tv.rcsRight + Math.max(0, -tv.rcsYaw) * 0.95, flicker);
+    updateRcsJetGroup(rcsJets.bowPortOut, tv.rcsLeft + Math.max(0, -tv.rcsYaw) * 0.95, elapsedSec, 2.1);
+    updateRcsJetGroup(rcsJets.bowStbdOut, tv.rcsRight + Math.max(0, tv.rcsYaw) * 0.95, elapsedSec, 2.9);
+    updateRcsJetGroup(rcsJets.sternPortOut, tv.rcsLeft + Math.max(0, tv.rcsYaw) * 0.95, elapsedSec, 3.7);
+    updateRcsJetGroup(rcsJets.sternStbdOut, tv.rcsRight + Math.max(0, -tv.rcsYaw) * 0.95, elapsedSec, 4.4);
 
-    updateRcsJetGroup(rcsJets.bowDorsalUp, tv.rcsUp + Math.max(0, -tv.rcsPitch) * 0.95, flicker);
-    updateRcsJetGroup(rcsJets.bowVentralDown, tv.rcsDown + Math.max(0, tv.rcsPitch) * 0.95, flicker);
-    updateRcsJetGroup(rcsJets.sternDorsalUp, tv.rcsUp + Math.max(0, tv.rcsPitch) * 0.95, flicker);
-    updateRcsJetGroup(rcsJets.sternVentralDown, tv.rcsDown + Math.max(0, -tv.rcsPitch) * 0.95, flicker);
+    updateRcsJetGroup(rcsJets.bowDorsalUp, tv.rcsUp + Math.max(0, -tv.rcsPitch) * 0.95, elapsedSec, 5.1);
+    updateRcsJetGroup(rcsJets.bowVentralDown, tv.rcsDown + Math.max(0, tv.rcsPitch) * 0.95, elapsedSec, 5.8);
+    updateRcsJetGroup(rcsJets.sternDorsalUp, tv.rcsUp + Math.max(0, tv.rcsPitch) * 0.95, elapsedSec, 6.5);
+    updateRcsJetGroup(rcsJets.sternVentralDown, tv.rcsDown + Math.max(0, -tv.rcsPitch) * 0.95, elapsedSec, 7.2);
 
-    updateRcsJetGroup(rcsJets.rollLeft, Math.max(0, tv.rcsRoll) * 1.0, flicker);
-    updateRcsJetGroup(rcsJets.rollRight, Math.max(0, -tv.rcsRoll) * 1.0, flicker);
+    updateRcsJetGroup(rcsJets.rollLeft, Math.max(0, tv.rcsRoll) * 1.0, elapsedSec, 8.0);
+    updateRcsJetGroup(rcsJets.rollRight, Math.max(0, -tv.rcsRoll) * 1.0, elapsedSec, 8.9);
 
     for (const pdc of state.level2.pdcs) {
       pdcMounts[pdc.id].update(

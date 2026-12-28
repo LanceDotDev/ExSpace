@@ -1,21 +1,25 @@
 import React, { useState } from 'react';
-import { Code2, Crosshair, Layers, Orbit, Play, RotateCcw, X } from 'lucide-react';
+import { Code2, Crosshair, Layers, Orbit, Play, RotateCcw, Wrench, X } from 'lucide-react';
 import { UNITY_BLUEPRINT_SCRIPTS } from '../data/unityBlueprint';
 import type { HudTelemetrySnapshot } from '../scene/FlightSceneCanvas';
 import type { LevelId } from '../sim/level2System';
 
 interface TitleScreenProps {
   selectedLevel: LevelId;
+  activeShipName: string;
   onSelectLevel: (level: LevelId) => void;
   onStart: () => void;
+  onOpenShipyard: () => void;
   onOpenSpec: () => void;
   onOpenBlueprint: () => void;
 }
 
 export const TitleScreen: React.FC<TitleScreenProps> = ({
   selectedLevel,
+  activeShipName,
   onSelectLevel,
   onStart,
+  onOpenShipyard,
   onOpenSpec,
   onOpenBlueprint,
 }) => {
@@ -33,7 +37,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
       <div />
 
       {/* Primary Title Lockup & Level Selection anchored in left negative space */}
-      <div className="pointer-events-auto max-w-xl">
+      <div className="pointer-events-auto max-w-2xl">
         {/* Custom Inline SVG Aerospace Crest */}
         <svg
           width="88"
@@ -68,7 +72,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
             aria-checked={selectedLevel === 1}
             data-level-select="1"
             onClick={() => onSelectLevel(1)}
-            className={`text-left rounded-md border p-3 transition-colors cursor-pointer backdrop-blur-xs ${
+            className={`text-left rounded-md border p-3 transition-colors cursor-pointer ${
               selectedLevel === 1
                 ? 'border-amber-400 bg-slate-950/85 ring-1 ring-amber-400/35'
                 : 'border-slate-700/80 bg-slate-950/80 hover:border-slate-500'
@@ -92,7 +96,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
             aria-checked={selectedLevel === 2}
             data-level-select="2"
             onClick={() => onSelectLevel(2)}
-            className={`text-left rounded-md border p-3 transition-colors cursor-pointer backdrop-blur-xs ${
+            className={`text-left rounded-md border p-3 transition-colors cursor-pointer ${
               selectedLevel === 2
                 ? 'border-sky-400 bg-slate-950/85 ring-1 ring-sky-400/35'
                 : 'border-slate-700/80 bg-slate-950/80 hover:border-slate-500'
@@ -111,12 +115,12 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
           </button>
         </div>
 
-        <div className="mt-5 flex flex-wrap items-center gap-3">
+        <div className="mt-5 flex flex-wrap items-center gap-2.5">
           <button
             type="button"
             data-start="true"
             onClick={onStart}
-            className="inline-flex items-center gap-2 rounded-md bg-amber-400 px-6 py-3 text-sm font-semibold text-slate-950 hover:bg-amber-300 transition-colors cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-2 rounded-md bg-amber-400 px-5 py-2.5 text-sm font-semibold text-slate-950 hover:bg-amber-300 transition-colors cursor-pointer whitespace-nowrap"
           >
             <Play className="h-4 w-4 fill-current" />
             <span>{selectedLevel === 2 ? 'Launch Level 2' : 'Launch Level 1'}</span>
@@ -124,8 +128,19 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
 
           <button
             type="button"
+            data-open-shipyard="true"
+            onClick={onOpenShipyard}
+            className="inline-flex items-center gap-2 rounded-md border border-sky-500/70 px-3.5 py-2.5 text-sm font-medium text-sky-200 hover:border-sky-300 hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+            style={{ backgroundColor: 'rgba(10, 18, 34, 0.9)' }}
+          >
+            <Wrench className="h-4 w-4" />
+            <span>Shipyard</span>
+          </button>
+
+          <button
+            type="button"
             onClick={onOpenBlueprint}
-            className="inline-flex items-center gap-2 rounded-md border border-slate-600 px-4 py-3 text-sm font-medium text-slate-200 hover:border-amber-400 hover:text-amber-300 transition-colors cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-2 rounded-md border border-slate-600 px-3.5 py-2.5 text-sm font-medium text-slate-200 hover:border-amber-400 hover:text-amber-300 transition-colors cursor-pointer whitespace-nowrap"
             style={{ backgroundColor: 'rgba(10, 16, 29, 0.85)' }}
           >
             <Layers className="h-4 w-4" />
@@ -135,12 +150,15 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
           <button
             type="button"
             onClick={onOpenSpec}
-            className="inline-flex items-center gap-2 rounded-md border border-slate-600 px-4 py-3 text-sm font-medium text-slate-200 hover:border-sky-400 hover:text-sky-300 transition-colors cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-2 rounded-md border border-slate-600 px-3.5 py-2.5 text-sm font-medium text-slate-200 hover:border-sky-400 hover:text-sky-300 transition-colors cursor-pointer whitespace-nowrap"
             style={{ backgroundColor: 'rgba(10, 16, 29, 0.85)' }}
           >
             <Code2 className="h-4 w-4" />
             <span>Unity 6 C# Spec</span>
           </button>
+        </div>
+        <div className="mt-2.5 text-xs text-slate-400">
+          Active Hull: <span className="text-slate-200 font-medium">{activeShipName}</span>
         </div>
       </div>
 
@@ -159,6 +177,7 @@ interface PauseModalProps {
   onResume: () => void;
   onRestart: () => void;
   onReturnToTitle: () => void;
+  onOpenShipyard: () => void;
   onOpenSpec: () => void;
   onOpenBlueprint: () => void;
 }
@@ -168,6 +187,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
   onResume,
   onRestart,
   onReturnToTitle,
+  onOpenShipyard,
   onOpenSpec,
   onOpenBlueprint,
 }) => {
@@ -206,6 +226,13 @@ export const PauseModal: React.FC<PauseModalProps> = ({
             className="w-full rounded-md border border-slate-700 bg-slate-900 px-4 py-2.5 text-sm font-medium text-slate-200 hover:border-slate-500 transition-colors cursor-pointer"
           >
             Restart Mission
+          </button>
+          <button
+            type="button"
+            onClick={onOpenShipyard}
+            className="w-full rounded-md border border-sky-600/70 bg-slate-900 px-4 py-2.5 text-sm font-medium text-sky-300 hover:border-sky-400 transition-colors cursor-pointer"
+          >
+            Open Modular Shipyard
           </button>
           <button
             type="button"

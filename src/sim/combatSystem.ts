@@ -391,7 +391,8 @@ export function stepCombatSimulation(
   fireRocketsRequested: boolean,
   manualAimWorldPoint: DoubleVector3 | null,
   elapsedSec: number,
-  dt: number
+  dt: number,
+  cannonMuzzlesLocal?: Vec3[]
 ): CombatStepEvent {
   const evt: CombatStepEvent = {
     fired: false,
@@ -539,17 +540,22 @@ export function stepCombatSimulation(
     }
   }
 
-  // 3B. Fire Twin Fixed Bow Railgun Cannons along -Z boresight
+  // 3B. Fire Fixed Bow / Spine Railgun Cannons along -Z boresight from exact mounted muzzles
   if (fireCannonsRequested && turret.cannonCooldownSec <= 0) {
     const forwardWorld = rotateVec3ByQuat({ x: 0, y: 0, z: -1 }, shipOrientation);
     let spawned = 0;
-    for (let i = 0; i < BOW_CANNON_MUZZLE_X_OFFSETS.length; i++) {
+    const muzzleCount =
+      cannonMuzzlesLocal && cannonMuzzlesLocal.length > 0
+        ? cannonMuzzlesLocal.length
+        : BOW_CANNON_MUZZLE_X_OFFSETS.length;
+    for (let i = 0; i < muzzleCount; i++) {
       const slot = findInactiveProjectileSlot(projectiles);
       if (!slot) break;
-      const offsetWorld = rotateVec3ByQuat(
-        { x: BOW_CANNON_MUZZLE_X_OFFSETS[i], y: -0.22, z: -9.6 },
-        shipOrientation
-      );
+      const localMuzzle =
+        cannonMuzzlesLocal && cannonMuzzlesLocal.length > 0
+          ? cannonMuzzlesLocal[i]
+          : { x: BOW_CANNON_MUZZLE_X_OFFSETS[i], y: -0.22, z: -9.6 };
+      const offsetWorld = rotateVec3ByQuat(localMuzzle, shipOrientation);
       const mx = shipTruePos.x + offsetWorld.x;
       const my = shipTruePos.y + offsetWorld.y;
       const mz = shipTruePos.z + offsetWorld.z;

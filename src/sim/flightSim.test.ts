@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_CORVETTE_CONFIG,
+  EPSTEIN_DRIVE_SPEC,
+  RCS_THRUSTER_NEWTONS_PER_NOZZLE,
   calculateShipMassProperties,
 } from './shipModules';
 import {
@@ -166,7 +168,8 @@ test('Normal forward drive ramps from 0.5 G to 2.0 G over 4 seconds, and boost g
 test('Flight Assist ON damps drift velocity toward zero when controls are released', () => {
   const state = createInitialFlightState();
   state.flightAssist = true;
-  state.velocityWorld = { x: 18, y: -10, z: -25 };
+  // Realistic drift velocity scaled to 5,000 N/nozzle (20,000 N/axis) RCS braking authority
+  state.velocityWorld = { x: 1.0, y: -0.6, z: -1.4 };
 
   for (let i = 0; i < 360; i++) {
     stepFlightSimulation(state, IDLE_INPUT, 1 / 60);
@@ -478,7 +481,8 @@ test('Sustained high-G overburn knocks pilot unconscious (G-LOC), engages dead-m
     state.velocityWorld.z
   );
   assert.equal(state.thrusterVisuals.mainDriveIntensity, 0);
-  assert.ok(speedAfterTwoSeconds < speedAtGloc - 30);
+  // At 20,000 N retro RCS (~0.37 m/s^2), 2 s decelerates by ~0.74 m/s
+  assert.ok(speedAfterTwoSeconds < speedAtGloc - 0.5);
   // 2.0s elapsed -> timer should be ~3.0s accurately
   assert.ok(Math.abs(state.pilotG.unconsciousTimerSec - 3.0) < 0.05);
 
@@ -525,6 +529,37 @@ test('Crash-couch Juice delays G-LOC and Flip-Retrograde + RCS snap ship 180 deg
   const recoilState = createInitialFlightState();
   stepFlightSimulation(recoilState, { ...IDLE_INPUT, fireCannons: true }, 1 / 60);
   assert.ok(recoilState.velocityWorld.z > 0.8);
+});
+
+test('Epstein Drive specs and 5,000 N/nozzle forward retro RCS plumes trigger on reverse (S) and brake (B)', () => {
+  assert.equal(EPSTEIN_DRIVE_SPEC.ratedThrustN, 6_370_000);
+  assert.equal(EPSTEIN_DRIVE_SPEC.specificImpulseSec, 1_927_000);
+  assert.equal(EPSTEIN_DRIVE_SPEC.exhaustVelocityMps, 18_900_000);
+  assert.equal(EPSTEIN_DRIVE_SPEC.massFlowRateKgPerSec, 2.2);
+  assert.equal(EPSTEIN_DRIVE_SPEC.thrustPowerTw, 60.2);
+  assert.equal(EPSTEIN_DRIVE_SPEC.totalPowerOutputTw, 96.8);
+  assert.equal(EPSTEIN_DRIVE_SPEC.fusionType, 'D-He3 (1:2)');
+  assert.equal(RCS_THRUSTER_NEWTONS_PER_NOZZLE, 5_000);
+  assert.equal(DEFAULT_CORVETTE_CONFIG.rcs.translationThrustN, 20_000);
+
+  // Holding S (reverse thrust without turning around) fires forward-facing (-Z) RCS plumes
+  const reverseState = createInitialFlightState();
+  stepFlightSimulation(reverseState, { ...IDLE_INPUT, throttleForward: -1 }, 1 / 60);
+  assert.ok(
+    reverseState.thrusterVisuals.rcsForward > 0.5,
+    `Expected rcsForward > 0.5 when reversing (S), got ${reverseState.thrusterVisuals.rcsForward}`
+  );
+  assert.equal(reverseState.thrusterVisuals.mainDriveIntensity, 0);
+
+  // Holding B (brake while drifting forward along -Z) fires forward-facing (-Z) RCS plumes
+  const brakeState = createInitialFlightState();
+  brakeState.velocityWorld = { x: 0, y: 0, z: -20 };
+  stepFlightSimulation(brakeState, { ...IDLE_INPUT, brake: true }, 1 / 60);
+  assert.ok(
+    brakeState.thrusterVisuals.rcsForward > 0.5,
+    `Expected rcsForward > 0.5 when braking (B), got ${brakeState.thrusterVisuals.rcsForward}`
+  );
+  assert.equal(brakeState.thrusterVisuals.mainDriveIntensity, 0);
 });
 
 

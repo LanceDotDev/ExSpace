@@ -85,6 +85,22 @@ export interface MassInertiaSnapshot {
   totalCombatValue: number;
 }
 
+export const RCS_THRUSTER_NEWTONS_PER_NOZZLE = 5_000;
+
+export const EPSTEIN_DRIVE_SPEC = {
+  ratedThrustN: 6_370_000,         // 6,370,000 N (6.37 MN)
+  specificImpulseSec: 1_927_000,   // 1,927,000 seconds
+  exhaustVelocityMps: 18_900_000,  // 18,900,000 m/s (~6.3% c exact; ~6.8% ref)
+  exhaustVelocityPctC: 6.3,
+  massFlowRateKgPerSec: 2.2,       // 2.2 kg/s rated injector flow
+  thrustPowerTw: 60.2,             // 60.2 TW jet power
+  totalPowerOutputTw: 96.8,        // 96.8 TW total reactor output
+  fusionType: 'D-He3 (1:2)',       // Deuterium-Helium-3 1:2 mixture ratio
+  minPulseRateHz: 10,              // >= 10 pulses/sec at idle/cruise
+  maxPulseRateHz: 200,             // Hundreds of pulses/sec at high burn
+  rociDryTwrRef: 2.6,
+} as const;
+
 /**
  * Default Level 1 Greybox Corvette configuration mirroring Unity ScriptableObject assets
  * under Assets/Data/Modules/.
@@ -102,23 +118,24 @@ export const DEFAULT_CORVETTE_CONFIG: CorvetteConfig = {
     id: 'drive_epstein_mk1',
     displayName: 'Stern Concentric Fusion Burner & 4 Strakes',
     dryMassKg: 5800,
-    nominalThrustN: 1267019, // 2.0 G at full 64.6 t launch mass
-    overburnThrustN: 3167548, // 5.0 G at full 64.6 t launch mass
+    nominalThrustN: EPSTEIN_DRIVE_SPEC.ratedThrustN,
+    overburnThrustN: EPSTEIN_DRIVE_SPEC.ratedThrustN,
     nominalStartG: 0.5,
     nominalPeakG: 2.0,
     nominalRampSeconds: 4.0,
     overburnG: 5.0,
-    nominalBurnRateKgPerSec: 11,
-    overburnRateKgPerSec: 27,
+    nominalBurnRateKgPerSec: 0.88, // Scales smoothly up to 2.2 kg/s rated peak at 5 G overburn
+    overburnRateKgPerSec: EPSTEIN_DRIVE_SPEC.massFlowRateKgPerSec,
     localOffset: { x: 0, y: 0, z: 7.1 },
   },
   rcs: {
     id: 'rcs_cold_gas_quad',
     displayName: 'Bow Cheek, Outrigger & Stern Quad RCS Jets',
     dryMassKg: 2600,
-    translationThrustN: 1350000,
+    // 4 nozzles firing simultaneously per translation axis @ 5,000 N each
+    translationThrustN: RCS_THRUSTER_NEWTONS_PER_NOZZLE * 4,
     angularTorqueNm: { x: 1850000, y: 1850000, z: 680000 },
-    burnRateKgPerSec: 5.2,
+    burnRateKgPerSec: 1.4,
   },
   propellantTank: {
     id: 'tank_deuterium_aft',

@@ -6,6 +6,12 @@ import {
 } from '../sim/level2System';
 import type { DoubleVector3 } from '../sim/mathTypes';
 import { createTorpedoMeshGroup, type TorpedoMeshVisual } from './weaponModels';
+import {
+  createEpsteinPlumeGeometry,
+  createEpsteinPlumeMaterial,
+  createExpandingRcsConeGeometry,
+  createRcsVaporPlumeMaterial,
+} from './thrusterShaders';
 
 export interface Level2VisualsRig {
   group: THREE.Group;
@@ -54,28 +60,99 @@ function createRockyAsteroidGeometry(radius: number, seed: number): THREE.Buffer
   return geo;
 }
 
+interface EnemyVisualEntry {
+  root: THREE.Group;
+  hullMat: THREE.MeshStandardMaterial;
+  body: THREE.Mesh;
+  plumes: THREE.Group[];
+  rcsPort: THREE.Mesh;
+  rcsStbd: THREE.Mesh;
+  rcsDorsal: THREE.Mesh;
+  rcsVentral: THREE.Mesh;
+  prevVel: THREE.Vector3;
+  hasPrevVel: boolean;
+}
+
+const _enemyAccel = new THREE.Vector3();
+const _enemyQuatInv = new THREE.Quaternion();
+
 function createEnemyCorvetteMesh(
   bodyGeo: THREE.BufferGeometry,
   wingGeo: THREE.BufferGeometry,
   engineGeo: THREE.BufferGeometry,
+  plumeOuterGeo: THREE.BufferGeometry,
+  plumeCoreGeo: THREE.BufferGeometry,
+  rcsGeo: THREE.BufferGeometry,
   hullMat: THREE.MeshStandardMaterial,
   darkMat: THREE.Material,
-  glowMat: THREE.Material
-): THREE.Group {
+  plumeOuterMat: THREE.Material,
+  plumeCoreMat: THREE.Material,
+  rcsMat: THREE.Material
+): EnemyVisualEntry {
   const g = new THREE.Group();
   const hull = new THREE.Mesh(bodyGeo, hullMat);
   const wings = new THREE.Mesh(wingGeo, darkMat);
   wings.position.set(0, 0, 1.5);
   const bridge = new THREE.Mesh(new THREE.BoxGeometry(3.2, 2.2, 5.2), darkMat);
   bridge.position.set(0, 2.6, -2.5);
-  const engL = new THREE.Mesh(engineGeo, glowMat);
-  engL.position.set(-4.5, 0, 11.2);
-  const engR = new THREE.Mesh(engineGeo, glowMat);
-  engR.position.set(4.5, 0, 11.2);
-  const engC = new THREE.Mesh(engineGeo, glowMat);
-  engC.position.set(0, 0, 11.8);
-  g.add(hull, wings, bridge, engL, engR, engC);
-  return g;
+  g.add(hull, wings, bridge);
+
+  // 3 armored drive bells + 2-layer Expanse Epstein fusion plumes
+  const bellOffsets: Array<[number, number, number, number]> = [
+    [-4.5, 0, 11.2, 0.88],
+    [4.5, 0, 11.2, 0.88],
+    [0, 0, 11.8, 1.15],
+  ];
+  const plumes: THREE.Group[] = [];
+  for (const [bx, by, bz, scale] of bellOffsets) {
+    const bell = new THREE.Mesh(engineGeo, darkMat);
+    bell.position.set(bx, by, bz);
+    g.add(bell);
+
+    const pGrp = new THREE.Group();
+    pGrp.position.set(bx, by, bz + 1.0);
+    pGrp.scale.setScalar(scale);
+    const outer = new THREE.Mesh(plumeOuterGeo, plumeOuterMat);
+    const core = new THREE.Mesh(plumeCoreGeo, plumeCoreMat);
+    pGrp.add(outer, core);
+    g.add(pGrp);
+    plumes.push(pGrp);
+  }
+
+  // Forward/midship quad RCS vapor jets fired from orbital acceleration maneuvers
+  const rcsPort = new THREE.Mesh(rcsGeo, rcsMat);
+  rcsPort.position.set(-3.2, 0.0, -5.2);
+  rcsPort.rotation.z = Math.PI / 2;
+  rcsPort.visible = false;
+
+  const rcsStbd = new THREE.Mesh(rcsGeo, rcsMat);
+  rcsStbd.position.set(3.2, 0.0, -5.2);
+  rcsStbd.rotation.z = -Math.PI / 2;
+  rcsStbd.visible = false;
+
+  const rcsDorsal = new THREE.Mesh(rcsGeo, rcsMat);
+  rcsDorsal.position.set(0, 2.6, -5.8);
+  rcsDorsal.visible = false;
+
+  const rcsVentral = new THREE.Mesh(rcsGeo, rcsMat);
+  rcsVentral.position.set(0, -2.4, -5.8);
+  rcsVentral.rotation.z = Math.PI;
+  rcsVentral.visible = false;
+
+  g.add(rcsPort, rcsStbd, rcsDorsal, rcsVentral);
+
+  return {
+    root: g,
+    hullMat,
+    body: hull,
+    plumes,
+    rcsPort,
+    rcsStbd,
+    rcsDorsal,
+    rcsVentral,
+    prevVel: new THREE.Vector3(),
+    hasPrevVel: false,
+  };
 }
 
 /**
@@ -132,6 +209,44 @@ export function createLevel2Visuals(scene: THREE.Scene): Level2VisualsRig {
   const obstacleMeshes: Array<{ mesh: THREE.Object3D; baseMat: THREE.Material }> = [];
   let obstaclesBuiltForCount = 0;
 
+  // Shared Expanse Epstein drive & supersonic RCS vapor shaders for enemies and smart torpedoes
+  const enemyPlumeOuterGeo = createEpsteinPlumeGeometry(1.55, 0.24, 14.5, 16, 4);
+  const enemyPlumeCoreGeo = createEpsteinPlumeGeometry(0.75, 0.08, 8.8, 12, 3);
+  const enemyRcsGeo = createExpandingRcsConeGeometry(0.14, 0.85, 5.8, 8);
+  const enemyPlumeOuterMat = createEpsteinPlumeMaterial({
+    coreColor: 0xfed7aa,
+    outerColor: 0xdc2626,
+    overburnColor: 0xfef3c7,
+    baseAlpha: 0.82,
+    diamondCount: 4.5,
+    scrollSpeed: 16,
+    edgePower: 1.35,
+    isInnerCore: false,
+  });
+  const enemyPlumeCoreMat = createEpsteinPlumeMaterial({
+    coreColor: 0xffffff,
+    outerColor: 0xf97316,
+    overburnColor: 0xffffff,
+    baseAlpha: 0.96,
+    diamondCount: 5.5,
+    scrollSpeed: 22,
+    edgePower: 1.0,
+    isInnerCore: true,
+  });
+  const sharedRcsVaporMat = createRcsVaporPlumeMaterial({
+    coreColor: 0xffffff,
+    vaporColor: 0xbae6fd,
+    baseAlpha: 0.78,
+  });
+  disposables.push(
+    enemyPlumeOuterGeo,
+    enemyPlumeCoreGeo,
+    enemyRcsGeo,
+    enemyPlumeOuterMat,
+    enemyPlumeCoreMat,
+    sharedRcsVaporMat
+  );
+
   // Enemy ships
   const enemyBodyGeo = new THREE.ConeGeometry(5.6, 24, 6);
   enemyBodyGeo.rotateX(-Math.PI / 2);
@@ -140,7 +255,7 @@ export function createLevel2Visuals(scene: THREE.Scene): Level2VisualsRig {
   enemyEngGeo.rotateX(Math.PI / 2);
   disposables.push(enemyBodyGeo, enemyWingGeo, enemyEngGeo);
 
-  const enemyMeshes: Array<{ root: THREE.Group; hullMat: THREE.MeshStandardMaterial; body: THREE.Mesh }> = [];
+  const enemyMeshes: EnemyVisualEntry[] = [];
   for (let i = 0; i < 16; i++) {
     const hullMat = new THREE.MeshStandardMaterial({
       color: 0x3f4c5c,
@@ -148,20 +263,25 @@ export function createLevel2Visuals(scene: THREE.Scene): Level2VisualsRig {
       metalness: 0.6,
     });
     disposables.push(hullMat);
-    const root = createEnemyCorvetteMesh(
+    const vis = createEnemyCorvetteMesh(
       enemyBodyGeo,
       enemyWingGeo,
       enemyEngGeo,
+      enemyPlumeOuterGeo,
+      enemyPlumeCoreGeo,
+      enemyRcsGeo,
       hullMat,
       enemyDarkMat,
-      enemyGlowMat
+      enemyPlumeOuterMat,
+      enemyPlumeCoreMat,
+      sharedRcsVaporMat
     );
-    root.visible = false;
-    group.add(root);
-    enemyMeshes.push({ root, hullMat, body: root.children[0] as THREE.Mesh });
+    vis.root.visible = false;
+    group.add(vis.root);
+    enemyMeshes.push(vis);
   }
 
-  // Shared torpedo geometries & materials
+  // Shared torpedo geometries & Expanse torch/RCS shader materials
   const torpShared = {
     bodyGeo: new THREE.CylinderGeometry(0.58, 0.58, 5.2, 8).rotateX(Math.PI / 2),
     noseGeo: new THREE.CylinderGeometry(0.28, 0.58, 1.5, 8).rotateX(Math.PI / 2),
@@ -171,35 +291,53 @@ export function createLevel2Visuals(scene: THREE.Scene): Level2VisualsRig {
     rcsPodGeo: new THREE.BoxGeometry(0.32, 0.32, 0.72),
     finGeo: new THREE.BoxGeometry(0.28, 0.12, 1.15),
     bellGeo: new THREE.CylinderGeometry(0.36, 0.62, 1.45, 12).rotateX(Math.PI / 2),
-    plumeGeo: new THREE.ConeGeometry(0.58, 4.2, 10, 1, true).rotateX(Math.PI / 2).translate(0, 0, 2.1),
-    rcsJetGeo: new THREE.ConeGeometry(0.22, 1.5, 8, 1, true).translate(0, 0.75, 0),
+    plumeOuterGeo: createEpsteinPlumeGeometry(0.56, 0.10, 6.2, 12, 3),
+    plumeCoreGeo: createEpsteinPlumeGeometry(0.28, 0.03, 3.8, 10, 2),
+    rcsJetGeo: createExpandingRcsConeGeometry(0.08, 0.42, 2.35, 8),
     darkMat: new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.36, metalness: 0.78 }),
     hazardMat: new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.42, metalness: 0.3 }),
     lensMat: new THREE.MeshBasicMaterial({ color: 0x38bdf8 }),
-    plumePlayerMat: new THREE.MeshBasicMaterial({
-      color: 0x7dd3fc,
-      transparent: true,
-      opacity: 0.85,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      side: THREE.DoubleSide,
+    plumePlayerOuterMat: createEpsteinPlumeMaterial({
+      coreColor: 0xe0f2fe,
+      outerColor: 0x38bdf8,
+      overburnColor: 0xffffff,
+      baseAlpha: 0.88,
+      diamondCount: 4.5,
+      scrollSpeed: 22,
+      edgePower: 1.25,
+      isInnerCore: false,
     }),
-    plumeEnemyMat: new THREE.MeshBasicMaterial({
-      color: 0xfb7185,
-      transparent: true,
-      opacity: 0.9,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      side: THREE.DoubleSide,
+    plumePlayerCoreMat: createEpsteinPlumeMaterial({
+      coreColor: 0xffffff,
+      outerColor: 0x7dd3fc,
+      overburnColor: 0xffffff,
+      baseAlpha: 0.98,
+      diamondCount: 5.5,
+      scrollSpeed: 28,
+      edgePower: 0.95,
+      isInnerCore: true,
     }),
-    rcsJetMat: new THREE.MeshBasicMaterial({
-      color: 0xfef3c7,
-      transparent: true,
-      opacity: 0.82,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      side: THREE.DoubleSide,
+    plumeEnemyOuterMat: createEpsteinPlumeMaterial({
+      coreColor: 0xfef3c7,
+      outerColor: 0xf97316,
+      overburnColor: 0xffffff,
+      baseAlpha: 0.9,
+      diamondCount: 4.5,
+      scrollSpeed: 22,
+      edgePower: 1.25,
+      isInnerCore: false,
     }),
+    plumeEnemyCoreMat: createEpsteinPlumeMaterial({
+      coreColor: 0xffffff,
+      outerColor: 0xfb923c,
+      overburnColor: 0xffffff,
+      baseAlpha: 0.98,
+      diamondCount: 5.5,
+      scrollSpeed: 28,
+      edgePower: 0.95,
+      isInnerCore: true,
+    }),
+    rcsJetMat: sharedRcsVaporMat,
   };
   disposables.push(
     torpShared.bodyGeo,
@@ -210,14 +348,16 @@ export function createLevel2Visuals(scene: THREE.Scene): Level2VisualsRig {
     torpShared.rcsPodGeo,
     torpShared.finGeo,
     torpShared.bellGeo,
-    torpShared.plumeGeo,
+    torpShared.plumeOuterGeo,
+    torpShared.plumeCoreGeo,
     torpShared.rcsJetGeo,
     torpShared.darkMat,
     torpShared.hazardMat,
     torpShared.lensMat,
-    torpShared.plumePlayerMat,
-    torpShared.plumeEnemyMat,
-    torpShared.rcsJetMat
+    torpShared.plumePlayerOuterMat,
+    torpShared.plumePlayerCoreMat,
+    torpShared.plumeEnemyOuterMat,
+    torpShared.plumeEnemyCoreMat
   );
 
   const torpedoVisuals: TorpedoMeshVisual[] = [];
@@ -398,13 +538,23 @@ export function createLevel2Visuals(scene: THREE.Scene): Level2VisualsRig {
       }
     }
 
-    // Update hostile missile ships (hide pool slots when showEnemies is false or unused)
+    // Update shared Expanse propulsion shader clocks
+    enemyPlumeOuterMat.uniforms.uTime.value = elapsedSec;
+    enemyPlumeCoreMat.uniforms.uTime.value = elapsedSec;
+    sharedRcsVaporMat.uniforms.uTime.value = elapsedSec;
+    torpShared.plumePlayerOuterMat.uniforms.uTime.value = elapsedSec;
+    torpShared.plumePlayerCoreMat.uniforms.uTime.value = elapsedSec;
+    torpShared.plumeEnemyOuterMat.uniforms.uTime.value = elapsedSec;
+    torpShared.plumeEnemyCoreMat.uniforms.uTime.value = elapsedSec;
+
+    // Update hostile missile ships (with live 3-nozzle Epstein drives & acceleration-driven RCS jets)
     for (let i = 0; i < enemyMeshes.length; i++) {
       const vis = enemyMeshes[i];
       if (!vis) continue;
       const e = showEnemies ? state.enemies[i] : undefined;
       if (!e || (e.destroyed && e.koTimerSec <= 0)) {
         vis.root.visible = false;
+        vis.hasPrevVel = false;
         continue;
       }
       vis.root.visible = true;
@@ -418,14 +568,57 @@ export function createLevel2Visuals(scene: THREE.Scene): Level2VisualsRig {
         vis.root.scale.setScalar(f);
         vis.root.rotation.x += dt * 4.2;
         vis.root.rotation.z += dt * 5.0;
+        for (const p of vis.plumes) p.visible = false;
+        vis.rcsPort.visible = false;
+        vis.rcsStbd.visible = false;
+        vis.rcsDorsal.visible = false;
+        vis.rcsVentral.visible = false;
       } else {
         vis.root.scale.setScalar(1);
         vis.root.quaternion.set(e.orientation.x, e.orientation.y, e.orientation.z, e.orientation.w);
+
+        const speed = Math.hypot(e.velocityWorld.x, e.velocityWorld.y, e.velocityWorld.z);
+        const burnScale = Math.min(1.5, 0.55 + (speed / 28) * 0.65);
+        for (let pIdx = 0; pIdx < vis.plumes.length; pIdx++) {
+          const p = vis.plumes[pIdx];
+          p.visible = true;
+          const baseS = pIdx === 2 ? 1.15 : 0.88;
+          const flick = 0.92 + 0.16 * Math.sin(elapsedSec * 46 + i * 1.3 + pIdx * 1.9);
+          p.scale.set(baseS * (0.9 + burnScale * 0.12), baseS * (0.9 + burnScale * 0.12), baseS * burnScale * flick);
+        }
+
+        // Compute ship-local orbital acceleration to fire realistic RCS attitude puffs
+        if (vis.hasPrevVel && dt > 1e-4) {
+          _enemyAccel.set(
+            (e.velocityWorld.x - vis.prevVel.x) / dt,
+            (e.velocityWorld.y - vis.prevVel.y) / dt,
+            (e.velocityWorld.z - vis.prevVel.z) / dt
+          );
+          _enemyQuatInv.copy(vis.root.quaternion).invert();
+          _enemyAccel.applyQuaternion(_enemyQuatInv);
+          const latPulse = 0.85 + 0.3 * Math.sin(elapsedSec * 52 + i * 2.4);
+          const rcsShow = (v: number) => Math.abs(v) > 0.25;
+          vis.rcsPort.visible = rcsShow(_enemyAccel.x) && _enemyAccel.x > 0;
+          vis.rcsStbd.visible = rcsShow(_enemyAccel.x) && _enemyAccel.x < 0;
+          vis.rcsDorsal.visible = rcsShow(_enemyAccel.y) && _enemyAccel.y < 0;
+          vis.rcsVentral.visible = rcsShow(_enemyAccel.y) && _enemyAccel.y > 0;
+          if (vis.rcsPort.visible) vis.rcsPort.scale.set(1, Math.min(1.5, 0.7 + Math.abs(_enemyAccel.x) * 0.28) * latPulse, 1);
+          if (vis.rcsStbd.visible) vis.rcsStbd.scale.set(1, Math.min(1.5, 0.7 + Math.abs(_enemyAccel.x) * 0.28) * latPulse, 1);
+          if (vis.rcsDorsal.visible) vis.rcsDorsal.scale.set(1, Math.min(1.5, 0.7 + Math.abs(_enemyAccel.y) * 0.28) * latPulse, 1);
+          if (vis.rcsVentral.visible) vis.rcsVentral.scale.set(1, Math.min(1.5, 0.7 + Math.abs(_enemyAccel.y) * 0.28) * latPulse, 1);
+        } else {
+          vis.rcsPort.visible = false;
+          vis.rcsStbd.visible = false;
+          vis.rcsDorsal.visible = false;
+          vis.rcsVentral.visible = false;
+        }
+        vis.prevVel.set(e.velocityWorld.x, e.velocityWorld.y, e.velocityWorld.z);
+        vis.hasPrevVel = true;
       }
       vis.body.material = e.hitFlashTimerSec > 0 ? flashMat : vis.hullMat;
     }
 
-    // Update Expanse smart torpedoes (with micro-RCS jets)
+    // Update Expanse smart torpedoes (with 2-layer torch plumes & directional micro-RCS vapor jets)
     for (let i = 0; i < state.torpedoes.length; i++) {
       const t = state.torpedoes[i];
       const vis = torpedoVisuals[i];
@@ -445,7 +638,16 @@ export function createLevel2Visuals(scene: THREE.Scene): Level2VisualsRig {
         _dir.normalize();
         vis.root.quaternion.setFromUnitVectors(_fwdNegZ, _dir);
       }
-      vis.setBurnAndRcs(t.owner, t.driveBurn01, t.rcs.intensity, t.avoidingObstacle, elapsedSec);
+      vis.setBurnAndRcs(
+        t.owner,
+        t.driveBurn01,
+        t.rcs.pitch,
+        t.rcs.yaw,
+        t.rcs.intensity,
+        t.avoidingObstacle,
+        t.flightMode === 'eject',
+        elapsedSec
+      );
     }
 
     // Update pooled 40mm AP caseless tracer streaks

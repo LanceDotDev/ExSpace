@@ -285,3 +285,43 @@ test('Idle and stowed PDCs rest nose-forward without spinning housing or barrels
   assert.ok(Math.abs(top.yawRad - 0.42) < 0.05, `zenith pole must not flip yawRad, got ${top.yawRad}`);
 });
 
+test('Telemetry events fire cleanly for player lock, post-launch datalink, and enemy lock/solution warnings', () => {
+  const s = createInitialLevel2State();
+  for (const e of s.enemies) {
+    e.aiState = 'cooldown';
+    e.fireCooldownSec = 99;
+  }
+  const shooter = s.enemies[0];
+  shooter.fireCooldownSec = 0.05;
+  shooter.lockDurationSec = 0.45;
+  shooter.solutionDurationSec = 0.45;
+
+  // Cold launch before player lock finishes so we also observe playerDatalinkAssigned
+  assert.equal(
+    launchPlayerTorpedo(s, { x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 0 }, IDENTITY_QUAT),
+    true
+  );
+
+  let lockAcquiredCount = 0;
+  let datalinkCount = 0;
+  let enemyLockStartedCount = 0;
+  let enemySolutionStartedCount = 0;
+  let enemyLaunchCount = 0;
+
+  for (let i = 0; i < 160; i++) {
+    const { event } = stepLevel2Simulation(s, makeBaseStepParams({ elapsedSec: (i + 1) / 60 }));
+    if (event.playerLockAcquired) lockAcquiredCount += 1;
+    if (event.playerDatalinkAssigned) datalinkCount += 1;
+    if (event.enemyLockStarted) enemyLockStartedCount += 1;
+    if (event.enemySolutionStarted) enemySolutionStartedCount += 1;
+    if (event.enemyTorpedoLaunched) enemyLaunchCount += 1;
+  }
+
+  assert.equal(lockAcquiredCount, 1, 'player lock acquired event should fire once on rising edge');
+  assert.equal(datalinkCount, 1, 'datalink event should fire once when cold-launched torpedo links');
+  assert.equal(enemyLockStartedCount, 1, 'enemy lock warning should fire once when lock begins');
+  assert.equal(enemySolutionStartedCount, 1, 'enemy solution warning should fire once on transition');
+  assert.equal(enemyLaunchCount, 1, 'enemy torpedo launch warning should fire once on launch');
+});
+
+

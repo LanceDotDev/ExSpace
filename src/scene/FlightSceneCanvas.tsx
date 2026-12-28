@@ -9,11 +9,22 @@ import {
   getGateDistanceMeters,
   getProgradeDirectionWorld,
   stepFlightSimulation,
+  type ShipWeaponMuzzleProfile,
 } from '../sim/flightController';
 import { getTrueOrbitalPosition } from '../sim/floatingOrigin';
 import { lengthVec3 } from '../sim/mathTypes';
 import { createProceduralTextures } from './proceduralTextures';
-import { createCorvetteRig } from './corvetteMesh';
+import { createCorvetteRig, type CorvetteVisualRig } from './corvetteMesh';
+import { createModularShipRig } from './shipBuilderMeshes';
+import {
+  compileShipBlueprintToConfig,
+  extractShipWeaponHardpoints,
+  type ShipBlueprint,
+} from '../sim/shipBuilder';
+import {
+  EPSTEIN_DRIVE_SPEC,
+  RCS_THRUSTER_NEWTONS_PER_NOZZLE,
+} from '../sim/shipModules';
 import { createSpaceEnvironment } from './spaceEnvironment';
 import { createCombatVisuals } from './combatVisuals';
 import { createLevel2Visuals } from './level2Visuals';
@@ -88,6 +99,22 @@ export interface HudTelemetrySnapshot {
   elapsedSeconds: number;
   courseClearTimeSec: number | null;
   levelId: LevelId;
+  epstein: {
+    ratedThrustN: number;
+    specificImpulseSec: number;
+    exhaustVelocityMps: number;
+    exhaustVelocityPctC: number;
+    fusionType: string;
+    pulseRateHz: number;
+    massFlowKgPerSec: number;
+    ratedMassFlowKgPerSec: number;
+    thrustPowerTw: number;
+    ratedThrustPowerTw: number;
+    totalPowerOutputTw: number;
+    dryTwr: number;
+    rcsPerNozzleN: number;
+    rcsAxisThrustN: number;
+  };
   level2: {
     hullHp: number;
     maxHullHp: number;
@@ -110,7 +137,7 @@ export interface HudTelemetrySnapshot {
 }
 
 export interface FlightActionsHandle {
-  resetFlight: (nextLevelId?: LevelId) => void;
+  resetFlight: (nextLevelId?: LevelId, nextBlueprint?: ShipBlueprint | null) => void;
   toggleFlightAssist: () => void;
   toggleXray: () => void;
   cycleCamera: () => void;
@@ -131,6 +158,7 @@ export interface FlightActionsHandle {
 interface FlightSceneCanvasProps {
   gameState: GameScreenState;
   levelId: LevelId;
+  activeShipBlueprint?: ShipBlueprint | null;
   onTelemetry: (snapshot: HudTelemetrySnapshot) => void;
   onCourseComplete: (snapshot: HudTelemetrySnapshot) => void;
   onPauseToggle: () => void;
@@ -138,6 +166,47 @@ interface FlightSceneCanvasProps {
 }
 
 const FIXED_DT = 1 / 60;
+const MAX_DYNAMIC_WEAPON_RETICLES = 16;
+
+function buildWeaponMuzzleProfile(bp: ShipBlueprint | null): ShipWeaponMuzzleProfile | undefined {
+  if (!bp || bp.useLegacyCorvetteMesh) return undefined;
+  const hardpoints = extractShipWeaponHardpoints(bp);
+  const cannonMuzzlesLocal: Array<{ x: number; y: number; z: number }> = [];
+  const torpedoMuzzlesLocal: Array<{ x: number; y: number; z: number }> = [];
+  const pdcHardpointOverrides: ShipWeaponMuzzleProfile['pdcHardpointOverrides'] = [];
+  const assigned = new Set<'top' | 'bot' | 'port' | 'stbd'>();
+
+  for (const hp of hardpoints) {
+    if (hp.weaponKind === 'bow_cannon' || hp.weaponKind === 'spine_railgun') {
+      for (const m of hp.localMuzzleOffsets) cannonMuzzlesLocal.push(m);
+    } else if (
+      hp.weaponKind === 'torpedo_tube' ||
+      hp.weaponKind === 'missile_pod' ||
+      hp.weaponKind === 'vls_turret'
+    ) {
+      for (const m of hp.localMuzzleOffsets) torpedoMuzzlesLocal.push(m);
+    } else {
+      const up = hp.outwardNormalLocal;
+      let order: Array<'top' | 'bot' | 'port' | 'stbd'>;
+      if (up.y > 0.35) order = ['top', 'stbd', 'port', 'bot'];
+      else if (up.y < -0.35) order = ['bot', 'port', 'stbd', 'top'];
+      else if (up.x < -0.35) order = ['port', 'top', 'bot', 'stbd'];
+      else order = ['stbd', 'top', 'bot', 'port'];
+      const picked = order.find((id) => !assigned.has(id));
+      if (picked) {
+        assigned.add(picked);
+        pdcHardpointOverrides.push({
+          id: picked,
+          localOffset: hp.localMountPos,
+          outwardNormalLocal: hp.outwardNormalLocal,
+          isFlak: hp.weaponKind === 'flak_twin',
+          isGatling: hp.weaponKind === 'gatling_dome',
+        });
+      }
+    }
+  }
+  return { cannonMuzzlesLocal, torpedoMuzzlesLocal, pdcHardpointOverrides };
+}
 
 // Pre-allocated scratch math objects (zero GC inside frame loop)
 const _camTargetPos = new THREE.Vector3();
@@ -171,13 +240,15 @@ function detectSoftwareGl(): boolean {
     gl.getExtension('WEBGL_lose_context')?.loseContext();
     return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
   } catch {
-    return true;
+    // Do not force slow software-GL mode if WebGL renderer string is privacy-redacted or restricted
+    return false;
   }
 }
 
 export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
   gameState,
   levelId,
+  activeShipBlueprint,
   onTelemetry,
   onCourseComplete,
   onPauseToggle,
@@ -197,14 +268,18 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
   const targetMarkerRef = useRef<HTMLDivElement | null>(null);
   const targetInfoSpanRef = useRef<HTMLSpanElement | null>(null);
   const leadPipRef = useRef<HTMLDivElement | null>(null);
-  const pdcReticleRefs = useRef<Array<HTMLDivElement | null>>([null, null, null, null]);
-  const pdcReticleRingRefs = useRef<Array<SVGCircleElement | null>>([null, null, null, null]);
+  const weaponReticleRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const weaponReticleSvgRefs = useRef<Array<SVGSVGElement | null>>([]);
+  const weaponReticleLabelRefs = useRef<Array<HTMLSpanElement | null>>([]);
+  const weaponReticleStyleRefs = useRef<Array<Record<string, SVGGElement | null>>>([]);
   const vignetteRef = useRef<HTMLDivElement | null>(null);
 
   const gameStateRef = useRef<GameScreenState>(gameState);
   gameStateRef.current = gameState;
   const levelIdRef = useRef<LevelId>(levelId);
   levelIdRef.current = levelId;
+  const blueprintRef = useRef<ShipBlueprint | null>(activeShipBlueprint ?? null);
+  blueprintRef.current = activeShipBlueprint ?? null;
 
   const callbacksRef = useRef({ onTelemetry, onCourseComplete, onPauseToggle });
   callbacksRef.current = { onTelemetry, onCourseComplete, onPauseToggle };
@@ -221,7 +296,8 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.12;
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+    // Cap hardware pixel ratio at 1.5 to cut HiDPI fill-rate cost while keeping edges crisp
+    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.5));
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.domElement.style.display = 'block';
@@ -267,7 +343,16 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
 
     const maxAnisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
     const textures = createProceduralTextures(maxAnisotropy);
-    const corvette = createCorvetteRig(textures);
+    const buildRigForBlueprint = (bp: ShipBlueprint | null): { rig: CorvetteVisualRig; key: string } => {
+      if (bp && !bp.useLegacyCorvetteMesh) {
+        return { rig: createModularShipRig(bp, textures), key: `${bp.id}:${bp.updatedAtIso}` };
+      }
+      return { rig: createCorvetteRig(textures), key: 'legacy_corvette' };
+    };
+
+    const initialRig = buildRigForBlueprint(blueprintRef.current);
+    let corvette: CorvetteVisualRig = initialRig.rig;
+    let activeRigKey = initialRig.key;
     scene.add(corvette.root);
 
     const spaceEnv = createSpaceEnvironment(scene);
@@ -281,7 +366,17 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
     }
 
     // Simulation state
-    let sim: FlightSimulationState = createInitialFlightState(undefined, levelIdRef.current);
+    const initialBp = blueprintRef.current;
+    const initialConfig =
+      initialBp && !initialBp.useLegacyCorvetteMesh
+        ? compileShipBlueprintToConfig(initialBp)
+        : undefined;
+    const initialMuzzles = buildWeaponMuzzleProfile(initialBp);
+    let sim: FlightSimulationState = createInitialFlightState(
+      initialConfig,
+      levelIdRef.current,
+      initialMuzzles
+    );
     level2Visuals.setVisible(true);
     let cameraMode: CameraMode = 'chase';
     let inspectYaw = 0.65;
@@ -303,6 +398,11 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
     let pendingTorpedoLaunch = false;
     let pendingTogglePdc = false;
     let lastAlertBeepTime = 0;
+    let lastPlayerLockPingTime = 0;
+    let lastRcsPulseTime = 0;
+    let lastMissileRcsAudioTime = 0;
+    let prevMainDriveActive = false;
+    let prevRcsActive = false;
     let mouseFireDown = false;
     let mouseCannonDown = false;
     let mouseRocketDown = false;
@@ -506,14 +606,68 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         elapsedSeconds: sim.elapsedSeconds,
         courseClearTimeSec: sim.courseClearTimeSec,
         levelId: sim.levelId,
+        epstein: (() => {
+          const m = Math.max(0, Math.min(1.5, sim.thrusterVisuals.mainDriveIntensity));
+          const frac01 = m > 0.04 ? Math.min(1, m / 1.5) : 0;
+          const ratedThrustN = sim.config.mainDrive.nominalThrustN;
+          const dryMassKg = Math.max(1, sim.massProps.dryMassKg);
+          const dryTwr = ratedThrustN / (dryMassKg * 9.80665);
+          const pulseRateHz =
+            m > 0.04
+              ? Math.round(
+                  EPSTEIN_DRIVE_SPEC.minPulseRateHz +
+                    frac01 * (EPSTEIN_DRIVE_SPEC.maxPulseRateHz - EPSTEIN_DRIVE_SPEC.minPulseRateHz)
+                )
+              : 0;
+          const isOverburn = m > 1.05;
+          const massFlowKgPerSec =
+            m > 0.04
+              ? isOverburn
+                ? sim.config.mainDrive.overburnRateKgPerSec
+                : sim.config.mainDrive.nominalBurnRateKgPerSec * Math.min(1, m / 0.85)
+              : 0;
+          return {
+            ratedThrustN,
+            specificImpulseSec: EPSTEIN_DRIVE_SPEC.specificImpulseSec,
+            exhaustVelocityMps: EPSTEIN_DRIVE_SPEC.exhaustVelocityMps,
+            exhaustVelocityPctC: EPSTEIN_DRIVE_SPEC.exhaustVelocityPctC,
+            fusionType: EPSTEIN_DRIVE_SPEC.fusionType,
+            pulseRateHz,
+            massFlowKgPerSec,
+            ratedMassFlowKgPerSec: EPSTEIN_DRIVE_SPEC.massFlowRateKgPerSec,
+            thrustPowerTw: EPSTEIN_DRIVE_SPEC.thrustPowerTw * frac01,
+            ratedThrustPowerTw: EPSTEIN_DRIVE_SPEC.thrustPowerTw,
+            totalPowerOutputTw: EPSTEIN_DRIVE_SPEC.totalPowerOutputTw,
+            dryTwr,
+            rcsPerNozzleN: RCS_THRUSTER_NEWTONS_PER_NOZZLE,
+            rcsAxisThrustN: sim.config.rcs.translationThrustN,
+          };
+        })(),
         level2: l2Snapshot,
       };
     };
 
-    const resetFlight = (nextLevelId?: LevelId) => {
+    const resetFlight = (nextLevelId?: LevelId, nextBlueprint?: ShipBlueprint | null) => {
       const targetLevel = nextLevelId ?? levelIdRef.current;
+      const targetBp = nextBlueprint !== undefined ? nextBlueprint : blueprintRef.current;
       const prevXray = sim.xrayMode;
-      sim = createInitialFlightState(undefined, targetLevel);
+      const desiredKey =
+        targetBp && !targetBp.useLegacyCorvetteMesh
+          ? `${targetBp.id}:${targetBp.updatedAtIso}`
+          : 'legacy_corvette';
+      if (desiredKey !== activeRigKey) {
+        scene.remove(corvette.root);
+        corvette.dispose();
+        const rebuilt = buildRigForBlueprint(targetBp);
+        corvette = rebuilt.rig;
+        activeRigKey = rebuilt.key;
+        scene.add(corvette.root);
+      }
+      const nextConfig =
+        targetBp && !targetBp.useLegacyCorvetteMesh
+          ? compileShipBlueprintToConfig(targetBp)
+          : undefined;
+      sim = createInitialFlightState(nextConfig, targetLevel, buildWeaponMuzzleProfile(targetBp));
       level2Visuals.setVisible(true);
       sim.xrayMode = prevXray;
       corvette.setXrayMode(prevXray);
@@ -535,6 +689,11 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       _prevShipPos.set(0, 0, 0);
       _prevShipQuat.identity();
       lastAlertBeepTime = 0;
+      lastPlayerLockPingTime = 0;
+      lastRcsPulseTime = 0;
+      lastMissileRcsAudioTime = 0;
+      prevMainDriveActive = false;
+      prevRcsActive = false;
       mouseFireDown = false;
       mouseCannonDown = false;
       mouseRocketDown = false;
@@ -778,6 +937,17 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
     let trauma = 0;
     let wasPausedOrTitle = gameStateRef.current !== 'playing';
 
+    // Cache last written DOM values so unchanged frames skip style/layout invalidations
+    let lastGateDistText = '';
+    let lastProgradeSpeedText = '';
+    let lastProgradeColor = '';
+    let lastCursorFreeLook: boolean | null = null;
+    let lastTargetLabel = '';
+    let lastVignetteUnconscious: boolean | null = null;
+    const lastReticleStroke = new Array<string>(MAX_DYNAMIC_WEAPON_RETICLES).fill('');
+    const lastReticleLabel = new Array<string>(MAX_DYNAMIC_WEAPON_RETICLES).fill('');
+    const lastReticleStyle = new Array<string>(MAX_DYNAMIC_WEAPON_RETICLES).fill('');
+
     function afterDraw(cb: () => void) {
       const gl = renderer.getContext() as WebGL2RenderingContext;
       const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
@@ -785,13 +955,14 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       const poll = () => {
         const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
         if (state === gl.UNSIGNALED) {
-          frameId = window.setTimeout(poll, 5);
+          frameId = window.setTimeout(poll, 4);
         } else {
           if (sync) gl.deleteSync(sync);
-          frameId = window.setTimeout(cb, 80);
+          // Brief yield keeps headless software-GL responsive without trapping users at ~8 FPS
+          frameId = window.setTimeout(cb, 16);
         }
       };
-      frameId = window.setTimeout(poll, 5);
+      frameId = window.setTimeout(poll, 4);
     }
 
     const readFlightInput = (freeLookHeld: boolean): FlightControlInput => {
@@ -940,7 +1111,8 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       const nowMs = performance.now();
       const rawDt = Math.max(0, (nowMs - lastTimeMs) / 1000);
       lastTimeMs = nowMs;
-      const dt = Math.min(rawDt, 0.25);
+      // Lock max dt to 0.05s (max 3 fixed substeps) to prevent spiral-of-death & camera rubber-banding
+      const dt = Math.min(rawDt, 0.05);
       elapsedTotal += dt;
 
       const mode = gameStateRef.current;
@@ -954,10 +1126,10 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         }
         const input = readFlightInput(freeLookHeld);
         accumulator += dt;
-        const prevOriginX = sim.floatingOrigin.originOffset.x;
-        const prevOriginY = sim.floatingOrigin.originOffset.y;
-        const prevOriginZ = sim.floatingOrigin.originOffset.z;
         while (accumulator >= FIXED_DT) {
+          const stepOriginX = sim.floatingOrigin.originOffset.x;
+          const stepOriginY = sim.floatingOrigin.originOffset.y;
+          const stepOriginZ = sim.floatingOrigin.originOffset.z;
           _prevShipPos.set(
             sim.floatingOrigin.localPosition.x,
             sim.floatingOrigin.localPosition.y,
@@ -970,6 +1142,21 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
             sim.orientation.w
           );
           stepFlightSimulation(sim, input, FIXED_DT);
+          // Apply FloatingOrigin shift immediately per substep so _prevShipPos never double-shifts
+          const shiftDx = sim.floatingOrigin.originOffset.x - stepOriginX;
+          const shiftDy = sim.floatingOrigin.originOffset.y - stepOriginY;
+          const shiftDz = sim.floatingOrigin.originOffset.z - stepOriginZ;
+          if (shiftDx !== 0 || shiftDy !== 0 || shiftDz !== 0) {
+            camera.position.x -= shiftDx;
+            camera.position.y -= shiftDy;
+            camera.position.z -= shiftDz;
+            _camCurrentLook.x -= shiftDx;
+            _camCurrentLook.y -= shiftDy;
+            _camCurrentLook.z -= shiftDz;
+            _prevShipPos.x -= shiftDx;
+            _prevShipPos.y -= shiftDy;
+            _prevShipPos.z -= shiftDz;
+          }
           input.injectJuice = false;
           input.cycleTarget = false;
           input.reloadPdc = false;
@@ -985,10 +1172,25 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
           }
 
           const ev = sim.level2.lastEvent;
-          if (ev.pdcShotsCount > 0) audio.playPdcRotaryBurst(ev.pdcShotsCount);
+          const gatShots = ev.gatlingFiredCount ?? 0;
+          const flakShots = ev.flakFiredCount ?? 0;
+          const stdPdcShots = ev.pdcShotsCount - gatShots - flakShots;
+          if (gatShots > 0) audio.playGatlingDomeBurst(gatShots);
+          if (flakShots > 0) audio.playFlakCannonShot();
+          if ((ev.flakAirburstCount ?? 0) > 0) audio.playFlakAirburst(0.78);
+          if (stdPdcShots > 0) audio.playPdcRotaryBurst(stdPdcShots);
           if (ev.torpedoLaunched) audio.playTorpedoLaunch();
-          if (ev.enemyTorpedoLaunched) audio.playRedAlert('missile');
-          if (ev.alertEscalatedTo && ev.alertEscalatedTo !== 'clear') {
+          if (ev.playerLockAcquired) audio.playPlayerLockReady();
+          if (ev.playerDatalinkAssigned) audio.playDatalinkConfirm();
+          if (ev.enemyTorpedoLaunched) {
+            audio.playTorpedoLaunchWarning();
+            lastAlertBeepTime = elapsedTotal;
+          } else if (ev.enemySolutionStarted) {
+            audio.playEnemyLockWarning('solution');
+          } else if (ev.enemyLockStarted) {
+            audio.playEnemyLockWarning('lock');
+          }
+          if (ev.alertEscalatedTo && ev.alertEscalatedTo !== 'clear' && !ev.enemyTorpedoLaunched) {
             audio.playRedAlert(ev.alertEscalatedTo);
           }
           if (ev.playerCollision) {
@@ -1011,35 +1213,59 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
           accumulator -= FIXED_DT;
         }
 
-        // Repeating urgent warning beep while enemy missile is inbound
+        // Player torpedo lock-on acquisition sonar pings (cadence tightens as lock approaches 100%)
+        if (
+          sim.level2.selectedEnemyId !== null &&
+          !sim.level2.firingSolutionReady &&
+          sim.level2.lockProgress01 > 0.04 &&
+          sim.level2.lockProgress01 < 0.99 &&
+          !sim.level2.playerDestroyed
+        ) {
+          const pingInterval = 0.36 - sim.level2.lockProgress01 * 0.18;
+          if (elapsedTotal - lastPlayerLockPingTime >= pingInterval) {
+            lastPlayerLockPingTime = elapsedTotal;
+            audio.playPlayerLockPing(sim.level2.lockProgress01);
+          }
+        }
+
+        // Repeating urgent warning beep while enemy locks or missiles are inbound
         if (sim.level2.alert.level !== 'clear') {
           const interval =
             sim.level2.alert.level === 'critical'
-              ? 0.6
+              ? 0.58
               : sim.level2.alert.level === 'missile'
-              ? 1.4
-              : 2.3;
+              ? 1.35
+              : 2.15;
           if (elapsedTotal - lastAlertBeepTime >= interval) {
             lastAlertBeepTime = elapsedTotal;
             audio.playRedAlert(sim.level2.alert.level);
           }
         }
 
-        // Shift camera & look target by the exact FloatingOrigin recenter delta so transitions are seamless
-        const shiftDx = sim.floatingOrigin.originOffset.x - prevOriginX;
-        const shiftDy = sim.floatingOrigin.originOffset.y - prevOriginY;
-        const shiftDz = sim.floatingOrigin.originOffset.z - prevOriginZ;
-        if (shiftDx !== 0 || shiftDy !== 0 || shiftDz !== 0) {
-          camera.position.x -= shiftDx;
-          camera.position.y -= shiftDy;
-          camera.position.z -= shiftDz;
-          _camCurrentLook.x -= shiftDx;
-          _camCurrentLook.y -= shiftDy;
-          _camCurrentLook.z -= shiftDz;
-          _prevShipPos.x -= shiftDx;
-          _prevShipPos.y -= shiftDy;
-          _prevShipPos.z -= shiftDz;
+        // Subtle nearby smart-torpedo micro-RCS maneuver audio cue (within 360 m)
+        if (elapsedTotal - lastMissileRcsAudioTime >= 0.24) {
+          const shipTrueAudio = getTrueOrbitalPosition(sim.floatingOrigin);
+          let bestProx = 0;
+          for (let i = 0; i < sim.level2.torpedoes.length; i++) {
+            const torp = sim.level2.torpedoes[i];
+            if (!torp.active || (!torp.avoidingObstacle && torp.rcs.intensity < 0.45)) continue;
+            const d = Math.hypot(
+              torp.worldPosition.x - shipTrueAudio.x,
+              torp.worldPosition.y - shipTrueAudio.y,
+              torp.worldPosition.z - shipTrueAudio.z
+            );
+            if (d < 360) {
+              const prox = 1 - d / 360;
+              if (prox > bestProx) bestProx = prox;
+            }
+          }
+          if (bestProx > 0.12) {
+            lastMissileRcsAudioTime = elapsedTotal;
+            audio.playMissileRcsPuff(bestProx);
+          }
         }
+
+        // (FloatingOrigin camera/look shift is now applied per substep inside the while loop above)
 
         if (sim.levelId === 1) {
           const clearedNow = sim.gates.filter((g) => g.cleared).length;
@@ -1056,18 +1282,35 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         }
 
         const audioScale = sim.pilotG.unconscious ? 0.2 : 1;
-        audio.updateThrust(
-          sim.thrusterVisuals.mainDriveIntensity * audioScale,
-          (sim.thrusterVisuals.rcsAngularIntensity +
-            sim.thrusterVisuals.rcsLeft +
-            sim.thrusterVisuals.rcsRight +
-            sim.thrusterVisuals.rcsUp +
-            sim.thrusterVisuals.rcsDown) *
-            audioScale,
-          true
-        );
+        const mainDriveLevel = sim.thrusterVisuals.mainDriveIntensity;
+        const rcsLevel =
+          sim.thrusterVisuals.rcsAngularIntensity +
+          sim.thrusterVisuals.rcsForward +
+          sim.thrusterVisuals.rcsAft +
+          sim.thrusterVisuals.rcsLeft +
+          sim.thrusterVisuals.rcsRight +
+          sim.thrusterVisuals.rcsUp +
+          sim.thrusterVisuals.rcsDown;
+
+        // Crisp drive ignition thoom & RCS solenoid valve clack transients on fresh onset
+        const mainActiveNow = mainDriveLevel > 0.08 && !sim.pilotG.unconscious;
+        if (mainActiveNow && !prevMainDriveActive) {
+          audio.playDriveIgnition(mainDriveLevel > 1.1);
+        }
+        prevMainDriveActive = mainActiveNow;
+
+        const rcsActiveNow = rcsLevel > 0.14 && !sim.pilotG.unconscious;
+        if (rcsActiveNow && !prevRcsActive && elapsedTotal - lastRcsPulseTime > 0.11) {
+          audio.playRcsValvePulse(Math.min(1, rcsLevel * 0.75));
+          lastRcsPulseTime = elapsedTotal;
+        }
+        prevRcsActive = rcsActiveNow;
+
+        audio.updateThrust(mainDriveLevel * audioScale, rcsLevel * audioScale, true);
       } else {
         wasPausedOrTitle = true;
+        prevMainDriveActive = false;
+        prevRcsActive = false;
         audio.updateThrust(0, 0, false);
       }
 
@@ -1092,10 +1335,10 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         _prevShipQuat.copy(_currShipQuat);
       }
       corvette.root.position.copy(_shipWorldPos);
-      corvette.updateVisuals(sim, elapsedTotal);
-      // Re-apply interpolated quaternion after updateVisuals so ship hull never snaps on non-divisible frames
       corvette.root.quaternion.copy(_shipQuat);
-      const camDt = Math.min(dt, 0.05);
+      corvette.updateVisuals(sim, elapsedTotal, false);
+      // Camera dt matches clamped physics dt so ship & camera never drift out of phase
+      const camDt = dt;
 
       // Update Free-Track camera azimuth/pitch (active while holding C, smoothly re-centers when released)
       const targetFreeAz = freeLookHeld && mouseAim.active ? mouseAim.nx * 2.35 : 0;
@@ -1138,8 +1381,11 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         camera.lookAt(_camDesiredLook);
 
         const targetFov = 68 + sim.thrusterVisuals.mainDriveIntensity * 7.5;
-        camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 7, dt);
-        camera.updateProjectionMatrix();
+        const nextFov = THREE.MathUtils.damp(camera.fov, targetFov, 7, camDt);
+        if (Math.abs(nextFov - camera.fov) > 0.01) {
+          camera.fov = nextFov;
+          camera.updateProjectionMatrix();
+        }
       } else if (cameraMode === 'inspect') {
         // 3/4 Inspection Orbit Cam (great for viewing X-Ray modules & RCS jets)
         const dist = 21;
@@ -1172,7 +1418,10 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
             .addScaledVector(_shipUpWorld, 4.4);
           _camDesiredLook.copy(_shipWorldPos).addScaledVector(_freeLookDirWorld, 45);
         } else {
-          _camDesiredOffset.set(0, 5.4, 20.5).applyQuaternion(_shipQuat).add(_shipWorldPos);
+          const hullLen = sim.config.hull.dimensionsMeters.z;
+          const chaseBack = Math.max(20.5, hullLen * 0.82 + 9.5);
+          const chaseUp = Math.max(5.4, hullLen * 0.16 + 3.2);
+          _camDesiredOffset.set(0, chaseUp, chaseBack).applyQuaternion(_shipQuat).add(_shipWorldPos);
           _camDesiredLook.set(0, 0.9, -28).applyQuaternion(_shipQuat).add(_shipWorldPos);
         }
 
@@ -1184,8 +1433,11 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         camera.lookAt(_camCurrentLook);
 
         const targetFov = 62 + sim.thrusterVisuals.mainDriveIntensity * 6;
-        camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 6, camDt);
-        camera.updateProjectionMatrix();
+        const nextFov = THREE.MathUtils.damp(camera.fov, targetFov, 6, camDt);
+        if (Math.abs(nextFov - camera.fov) > 0.01) {
+          camera.fov = nextFov;
+          camera.updateProjectionMatrix();
+        }
 
         // Subtle high-G cockpit shake (zeroed cleanly below threshold so ship rests rock-steady)
         if (sim.pilotG.gMagnitude > 6.0 && mode === 'playing') {
@@ -1200,13 +1452,13 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         }
       }
 
-      // Sync sunlight & environment with FloatingOrigin
-      sunKey.position.set(
-        _shipWorldPos.x + 140,
-        _shipWorldPos.y + 95,
-        _shipWorldPos.z + 110
-      );
-      sunKey.target.position.copy(_shipWorldPos);
+      // Sync sunlight & environment with FloatingOrigin (texel-snapped to eliminate shadow edge shimmer)
+      const shadowTexel = 48 / 1024;
+      const sx = Math.round(_shipWorldPos.x / shadowTexel) * shadowTexel;
+      const sy = Math.round(_shipWorldPos.y / shadowTexel) * shadowTexel;
+      const sz = Math.round(_shipWorldPos.z / shadowTexel) * shadowTexel;
+      sunKey.position.set(sx + 140, sy + 95, sz + 110);
+      sunKey.target.position.set(sx, sy, sz);
       sunKey.target.updateMatrixWorld();
 
       spaceEnv.update(sim, camera.position, elapsedTotal);
@@ -1259,9 +1511,11 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
             gateMarkerRef.current.style.opacity = '1';
             gateMarkerRef.current.style.transform = `translate3d(${pt.x.toFixed(1)}px, ${pt.y.toFixed(1)}px, 0)`;
             if (gateDistSpanRef.current) {
-              gateDistSpanRef.current.textContent = `${Math.round(
-                getGateDistanceMeters(sim, activeGate)
-              )} m`;
+              const gateDistText = `${Math.round(getGateDistanceMeters(sim, activeGate))} m`;
+              if (gateDistText !== lastGateDistText) {
+                lastGateDistText = gateDistText;
+                gateDistSpanRef.current.textContent = gateDistText;
+              }
             }
           } else {
             gateMarkerRef.current.style.opacity = '0';
@@ -1299,8 +1553,16 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
             }
           }
           if (progradeSpeedSpanRef.current) {
-            progradeSpeedSpanRef.current.textContent = `${Math.round(speedNow)} m/s`;
-            progradeSpeedSpanRef.current.style.color = edgePt.behindCamera ? '#fcd34d' : '#7dd3fc';
+            const speedText = `${Math.round(speedNow)} m/s`;
+            if (speedText !== lastProgradeSpeedText) {
+              lastProgradeSpeedText = speedText;
+              progradeSpeedSpanRef.current.textContent = speedText;
+            }
+            const nextColor = edgePt.behindCamera ? '#fcd34d' : '#7dd3fc';
+            if (nextColor !== lastProgradeColor) {
+              lastProgradeColor = nextColor;
+              progradeSpeedSpanRef.current.style.color = nextColor;
+            }
           }
         } else if (progradeMarkerRef.current) {
           progradeMarkerRef.current.style.opacity = '0';
@@ -1314,24 +1576,27 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
             mouseAimCursorRef.current.style.opacity = '0.94';
             mouseAimCursorRef.current.style.transform = `translate3d(${cx.toFixed(1)}px, ${cy.toFixed(1)}px, 0)`;
 
-            if (mouseAimRingRef.current) {
-              mouseAimRingRef.current.setAttribute(
-                'stroke',
-                freeLookHeld ? '#f87171' : '#e2e8f0'
-              );
-              mouseAimRingRef.current.setAttribute(
-                'stroke-dasharray',
-                freeLookHeld ? 'none' : '5 4'
-              );
-            }
-            if (mouseAimDotRef.current) {
-              mouseAimDotRef.current.setAttribute(
-                'fill',
-                freeLookHeld ? '#f87171' : '#fbbf24'
-              );
-            }
-            if (mouseAimLabelRef.current) {
-              mouseAimLabelRef.current.textContent = freeLookHeld ? 'GUN AIM' : '';
+            if (lastCursorFreeLook !== freeLookHeld) {
+              lastCursorFreeLook = freeLookHeld;
+              if (mouseAimRingRef.current) {
+                mouseAimRingRef.current.setAttribute(
+                  'stroke',
+                  freeLookHeld ? '#f87171' : '#e2e8f0'
+                );
+                mouseAimRingRef.current.setAttribute(
+                  'stroke-dasharray',
+                  freeLookHeld ? 'none' : '5 4'
+                );
+              }
+              if (mouseAimDotRef.current) {
+                mouseAimDotRef.current.setAttribute(
+                  'fill',
+                  freeLookHeld ? '#f87171' : '#fbbf24'
+                );
+              }
+              if (mouseAimLabelRef.current) {
+                mouseAimLabelRef.current.textContent = freeLookHeld ? 'GUN AIM' : '';
+              }
             }
           } else {
             mouseAimCursorRef.current.style.opacity = '0';
@@ -1339,7 +1604,8 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         }
 
         if (shipBoreRef.current) {
-          const forwardWorld = rotateVec3ByQuat(_localForwardVec, sim.orientation);
+          // Project using interpolated _shipQuat so boresight never jitters relative to rendered hull
+          const forwardWorld = rotateVec3ByQuat(_localForwardVec, _shipQuat);
           const borePt = projectToScreen(
             _shipWorldPos.x + forwardWorld.x * 320,
             _shipWorldPos.y + forwardWorld.y * 320,
@@ -1380,7 +1646,8 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
           if (tPt && tPt.x >= 24 && tPt.x <= viewWidth - 24 && tPt.y >= 24 && tPt.y <= viewHeight - 24) {
             targetMarkerRef.current.style.opacity = '1';
             targetMarkerRef.current.style.transform = `translate3d(${tPt.x.toFixed(1)}px, ${tPt.y.toFixed(1)}px, 0)`;
-            if (targetInfoSpanRef.current) {
+            if (targetInfoSpanRef.current && activeProjTarget.label !== lastTargetLabel) {
+              lastTargetLabel = activeProjTarget.label;
               targetInfoSpanRef.current.textContent = activeProjTarget.label;
             }
 
@@ -1415,52 +1682,123 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
           if (leadPipRef.current) leadPipRef.current.style.opacity = '0';
         }
 
-        // 4 Faint War Thunder Naval-Style PDC Targeting Reticles (unified across all levels)
-        for (let i = 0; i < 4; i++) {
-          const el = pdcReticleRefs.current[i];
-          const ring = pdcReticleRingRefs.current[i];
-          const pdc = sim.level2.pdcs[i];
-          if (!el || !pdc || pdc.deployProgress01 < 0.2) {
-            if (el) el.style.opacity = '0';
-            continue;
+        // Dynamic blueprint-driven weapon reticules (1 per mounted weapon emitter, zero React re-renders)
+        const liveWeapons = corvette.weaponAimStates;
+        const codeCounts: Record<string, number> = {};
+        if (liveWeapons && liveWeapons.length > 0) {
+          for (let i = 0; i < liveWeapons.length; i++) {
+            const c = liveWeapons[i].code;
+            codeCounts[c] = (codeCounts[c] ?? 0) + 1;
           }
-          const pt = projectToScreen(
-            pdc.aimPointWorld.x - sim.floatingOrigin.originOffset.x,
-            pdc.aimPointWorld.y - sim.floatingOrigin.originOffset.y,
-            pdc.aimPointWorld.z - sim.floatingOrigin.originOffset.z
-          );
-          if (pt && pt.x >= 16 && pt.x <= viewWidth - 16 && pt.y >= 16 && pt.y <= viewHeight - 16) {
-            el.style.opacity = pdc.status === 'firing' ? '0.88' : pdc.targetKind === 'none' ? '0.32' : '0.62';
-            el.style.transform = `translate3d(${pt.x.toFixed(1)}px, ${pt.y.toFixed(1)}px, 0)`;
-            if (ring) {
-              ring.setAttribute(
-                'stroke',
+        }
+        const codeIdx: Record<string, number> = {};
+        for (let i = 0; i < MAX_DYNAMIC_WEAPON_RETICLES; i++) {
+          const el = weaponReticleRefs.current[i];
+          const svgEl = weaponReticleSvgRefs.current[i];
+          const lblEl = weaponReticleLabelRefs.current[i];
+          const groups = weaponReticleStyleRefs.current[i];
+          if (!el) continue;
+
+          let active = false;
+          let wx = 0;
+          let wy = 0;
+          let wz = 0;
+          let styleKey = 'crosshair';
+          let strokeCol = '#7dd3fc';
+          let opacityVal = '0.52';
+          let labelText = '';
+
+          if (liveWeapons && liveWeapons.length > 0) {
+            const w = liveWeapons[i];
+            if (w && w.active) {
+              active = true;
+              wx = w.aimWorldX;
+              wy = w.aimWorldY;
+              wz = w.aimWorldZ;
+              styleKey = w.style;
+              codeIdx[w.code] = (codeIdx[w.code] ?? 0) + 1;
+              labelText =
+                (codeCounts[w.code] ?? 0) > 1 ? `${w.code}${codeIdx[w.code]}` : w.code;
+              if (w.status === 'reloading') {
+                strokeCol = '#fb923c';
+                opacityVal = '0.68';
+              } else if (w.firing || w.status === 'firing') {
+                strokeCol = '#fde047';
+                opacityVal = '0.94';
+              } else if (!w.aimable) {
+                strokeCol = w.style === 'diamond' ? '#38bdf8' : '#e2e8f0';
+                opacityVal = '0.56';
+              } else if (w.status === 'tracking') {
+                strokeCol = w.style === 'flak' ? '#fca5a5' : '#7dd3fc';
+                opacityVal = '0.72';
+              } else {
+                strokeCol = w.style === 'flak' ? '#fca5a5' : w.style === 'dual_small' ? '#a5f3fc' : '#7dd3fc';
+                opacityVal = '0.38';
+              }
+            }
+          } else {
+            const pdc = sim.level2.pdcs[i];
+            if (pdc && pdc.deployProgress01 >= 0.2) {
+              active = true;
+              wx = pdc.aimPointWorld.x - sim.floatingOrigin.originOffset.x;
+              wy = pdc.aimPointWorld.y - sim.floatingOrigin.originOffset.y;
+              wz = pdc.aimPointWorld.z - sim.floatingOrigin.originOffset.z;
+              styleKey = 'crosshair';
+              labelText = `0${i + 1}`;
+              strokeCol =
                 pdc.status === 'reloading'
                   ? '#fb923c'
                   : pdc.status === 'firing'
                   ? '#fde047'
                   : pdc.targetKind === 'manual'
                   ? '#f87171'
-                  : '#7dd3fc'
-              );
+                  : '#7dd3fc';
+              opacityVal = pdc.status === 'firing' ? '0.88' : pdc.targetKind === 'none' ? '0.32' : '0.62';
+            }
+          }
+
+          if (!active || cameraMode === 'inspect') {
+            el.style.opacity = '0';
+            continue;
+          }
+
+          const pt = projectToScreen(wx, wy, wz);
+          if (pt && pt.x >= 16 && pt.x <= viewWidth - 16 && pt.y >= 16 && pt.y <= viewHeight - 16) {
+            el.style.opacity = opacityVal;
+            el.style.transform = `translate3d(${pt.x.toFixed(1)}px, ${pt.y.toFixed(1)}px, 0)`;
+
+            if (groups && styleKey !== lastReticleStyle[i]) {
+              lastReticleStyle[i] = styleKey;
+              for (const k of ['crosshair', 'dual_small', 'flak', 'diamond', 'bracket', 'rail']) {
+                const g = groups[k];
+                if (g) g.style.display = k === styleKey ? 'inline' : 'none';
+              }
+            }
+            if (svgEl && strokeCol !== lastReticleStroke[i]) {
+              lastReticleStroke[i] = strokeCol;
+              svgEl.style.color = strokeCol;
+            }
+            if (lblEl && labelText !== lastReticleLabel[i]) {
+              lastReticleLabel[i] = labelText;
+              lblEl.textContent = labelText;
             }
           } else {
             el.style.opacity = '0';
           }
         }
 
-        // G-Strain tunnel vision & G-LOC full blackout vignette
+        // G-Strain tunnel vision & G-LOC full blackout vignette (update gradient string only on state flip)
         if (vignetteRef.current) {
-          if (sim.pilotG.unconscious) {
-            vignetteRef.current.style.opacity = '0.97';
-            vignetteRef.current.style.background =
-              'radial-gradient(circle at center, rgba(2,4,9,0.92) 0%, rgba(2,3,8,0.97) 65%, rgba(0,0,0,0.99) 100%)';
-          } else {
-            const strainAlpha = Math.min(0.86, sim.pilotG.gStrain * 0.88);
-            vignetteRef.current.style.opacity = strainAlpha.toFixed(3);
-            vignetteRef.current.style.background =
-              'radial-gradient(circle at center, rgba(5,8,15,0) 36%, rgba(12,5,8,0.88) 85%, rgba(0,0,0,0.98) 100%)';
+          const isUnconscious = sim.pilotG.unconscious;
+          if (isUnconscious !== lastVignetteUnconscious) {
+            lastVignetteUnconscious = isUnconscious;
+            vignetteRef.current.style.background = isUnconscious
+              ? 'radial-gradient(circle at center, rgba(2,4,9,0.92) 0%, rgba(2,3,8,0.97) 65%, rgba(0,0,0,0.99) 100%)'
+              : 'radial-gradient(circle at center, rgba(5,8,15,0) 36%, rgba(12,5,8,0.88) 85%, rgba(0,0,0,0.98) 100%)';
           }
+          vignetteRef.current.style.opacity = isUnconscious
+            ? '0.97'
+            : Math.min(0.86, sim.pilotG.gStrain * 0.88).toFixed(3);
         }
       } else {
         if (gateMarkerRef.current) gateMarkerRef.current.style.opacity = '0';
@@ -1469,15 +1807,15 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         if (shipBoreRef.current) shipBoreRef.current.style.opacity = '0';
         if (targetMarkerRef.current) targetMarkerRef.current.style.opacity = '0';
         if (leadPipRef.current) leadPipRef.current.style.opacity = '0';
-        for (let i = 0; i < 4; i++) {
-          const el = pdcReticleRefs.current[i];
+        for (let i = 0; i < MAX_DYNAMIC_WEAPON_RETICLES; i++) {
+          const el = weaponReticleRefs.current[i];
           if (el) el.style.opacity = '0';
         }
         if (vignetteRef.current) vignetteRef.current.style.opacity = '0';
       }
 
-      // Throttled HUD React state push (~15 Hz normally, ~30 Hz during G-LOC for crisp medical countdown)
-      const telemetryIntervalMs = sim.pilotG.unconscious ? 32 : 65;
+      // Throttled HUD React state push (~10 Hz normally, ~20 Hz during G-LOC for crisp medical countdown)
+      const telemetryIntervalMs = sim.pilotG.unconscious ? 50 : 100;
       if (nowMs - lastTelemetryPush >= telemetryIntervalMs) {
         lastTelemetryPush = nowMs;
         callbacksRef.current.onTelemetry(buildSnapshot());
@@ -1681,37 +2019,116 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         </svg>
       </div>
 
-      {/* 4 Faint War Thunder Naval-Style PDC Targeting Reticles (01 TOP, 02 BOT, 03 PORT, 04 STBD) */}
-      {(['01', '02', '03', '04'] as const).map((code, idx) => (
+      {/* Dynamic Blueprint-Driven Weapons Reticules (1 per mounted weapon emitter) */}
+      {Array.from({ length: MAX_DYNAMIC_WEAPON_RETICLES }, (_, idx) => (
         <div
-          key={code}
+          key={`wret-${idx}`}
           ref={(el) => {
-            pdcReticleRefs.current[idx] = el;
+            weaponReticleRefs.current[idx] = el;
           }}
+          data-testid={`weapon-reticle-${idx}`}
           aria-hidden="true"
-          className={`pointer-events-none fixed left-0 top-0 -ml-3 -mt-3 opacity-0 flex flex-col items-center ${
+          className={`pointer-events-none fixed left-0 top-0 -ml-3.5 -mt-3.5 opacity-0 flex flex-col items-center ${
             gameState !== 'playing' ? 'hidden' : ''
           }`}
           style={{ filter: 'drop-shadow(0 0 2px rgba(0, 0, 0, 0.9))' }}
         >
-          <svg width="24" height="24" viewBox="0 0 24 24">
-            <circle
+          <svg
+            ref={(el) => {
+              weaponReticleSvgRefs.current[idx] = el;
+            }}
+            width="28"
+            height="28"
+            viewBox="0 0 28 28"
+            style={{ color: '#7dd3fc' }}
+          >
+            {/* Standard rotary/twin/bridge PDC crosshair */}
+            <g
               ref={(el) => {
-                pdcReticleRingRefs.current[idx] = el;
+                if (!weaponReticleStyleRefs.current[idx]) weaponReticleStyleRefs.current[idx] = {};
+                weaponReticleStyleRefs.current[idx].crosshair = el;
               }}
-              cx="12"
-              cy="12"
-              r="8.5"
-              fill="none"
-              stroke="#7dd3fc"
-              strokeWidth="1.2"
-              strokeDasharray="4 3"
-            />
-            <circle cx="12" cy="12" r="1.4" fill="#e0f2fe" />
+            >
+              <circle cx="14" cy="14" r="8.5" fill="none" stroke="currentColor" strokeWidth="1.25" strokeDasharray="4 3" />
+              <circle cx="14" cy="14" r="1.4" fill="currentColor" />
+            </g>
+
+            {/* Gatling Dome: smaller double side-by-side reticule */}
+            <g
+              ref={(el) => {
+                if (!weaponReticleStyleRefs.current[idx]) weaponReticleStyleRefs.current[idx] = {};
+                weaponReticleStyleRefs.current[idx].dual_small = el;
+              }}
+              style={{ display: 'none' }}
+            >
+              <circle cx="8.5" cy="14" r="5" fill="none" stroke="currentColor" strokeWidth="1.2" strokeDasharray="3 2" />
+              <circle cx="8.5" cy="14" r="1.1" fill="currentColor" />
+              <circle cx="19.5" cy="14" r="5" fill="none" stroke="currentColor" strokeWidth="1.2" strokeDasharray="3 2" />
+              <circle cx="19.5" cy="14" r="1.1" fill="currentColor" />
+            </g>
+
+            {/* Twin Flak Cannon: wide-bore flak ring with cardinal ticks */}
+            <g
+              ref={(el) => {
+                if (!weaponReticleStyleRefs.current[idx]) weaponReticleStyleRefs.current[idx] = {};
+                weaponReticleStyleRefs.current[idx].flak = el;
+              }}
+              style={{ display: 'none' }}
+            >
+              <circle cx="14" cy="14" r="9.5" fill="none" stroke="currentColor" strokeWidth="1.35" strokeDasharray="6 4" />
+              <line x1="14" y1="2" x2="14" y2="6.5" stroke="currentColor" strokeWidth="1.35" />
+              <line x1="14" y1="21.5" x2="14" y2="26" stroke="currentColor" strokeWidth="1.35" />
+              <line x1="2" y1="14" x2="6.5" y2="14" stroke="currentColor" strokeWidth="1.35" />
+              <line x1="21.5" y1="14" x2="26" y2="14" stroke="currentColor" strokeWidth="1.35" />
+              <circle cx="14" cy="14" r="1.6" fill="currentColor" />
+            </g>
+
+            {/* Missile pod / VLS / Torpedo tube diamond seeker */}
+            <g
+              ref={(el) => {
+                if (!weaponReticleStyleRefs.current[idx]) weaponReticleStyleRefs.current[idx] = {};
+                weaponReticleStyleRefs.current[idx].diamond = el;
+              }}
+              style={{ display: 'none' }}
+            >
+              <polygon points="14,4 24,14 14,24 4,14" fill="none" stroke="currentColor" strokeWidth="1.25" />
+              <circle cx="14" cy="14" r="1.3" fill="currentColor" />
+            </g>
+
+            {/* Fixed twin bow cannons bracket */}
+            <g
+              ref={(el) => {
+                if (!weaponReticleStyleRefs.current[idx]) weaponReticleStyleRefs.current[idx] = {};
+                weaponReticleStyleRefs.current[idx].bracket = el;
+              }}
+              style={{ display: 'none' }}
+            >
+              <path d="M5 10V18M23 10V18M5 14H8.5M19.5 14H23" fill="none" stroke="currentColor" strokeWidth="1.3" />
+              <circle cx="11.5" cy="14" r="1.1" fill="currentColor" />
+              <circle cx="16.5" cy="14" r="1.1" fill="currentColor" />
+            </g>
+
+            {/* Dorsal Spine Railgun sharp vertical/horizontal marker */}
+            <g
+              ref={(el) => {
+                if (!weaponReticleStyleRefs.current[idx]) weaponReticleStyleRefs.current[idx] = {};
+                weaponReticleStyleRefs.current[idx].rail = el;
+              }}
+              style={{ display: 'none' }}
+            >
+              <line x1="14" y1="3" x2="14" y2="10" stroke="currentColor" strokeWidth="1.45" />
+              <line x1="14" y1="18" x2="14" y2="25" stroke="currentColor" strokeWidth="1.45" />
+              <line x1="6" y1="14" x2="10.5" y2="14" stroke="currentColor" strokeWidth="1.3" />
+              <line x1="17.5" y1="14" x2="22" y2="14" stroke="currentColor" strokeWidth="1.3" />
+              <circle cx="14" cy="14" r="1.4" fill="currentColor" />
+            </g>
           </svg>
-          <span className="font-mono-tabular text-[8px] text-sky-100/90 hud-text-stroke leading-none mt-0.5">
-            {code}
-          </span>
+          <span
+            ref={(el) => {
+              weaponReticleLabelRefs.current[idx] = el;
+            }}
+            className="font-mono-tabular text-[8px] text-sky-100/90 hud-text-stroke leading-none mt-0.5 whitespace-nowrap"
+          />
         </div>
       ))}
     </div>

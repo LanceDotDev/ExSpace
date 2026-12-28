@@ -287,10 +287,21 @@ export function createDeployablePdcAssembly(
 
 export interface TorpedoMeshVisual {
   root: THREE.Group;
-  mainPlume: THREE.Mesh;
+  mainPlumeGroup: THREE.Group;
+  mainPlumeOuter: THREE.Mesh;
+  mainPlumeCore: THREE.Mesh;
   rcsJets: THREE.Mesh[];
   hullMat: THREE.MeshStandardMaterial;
-  setBurnAndRcs: (owner: 'player' | 'enemy', burn01: number, rcsIntensity: number, avoidObs: boolean, elapsedSec: number) => void;
+  setBurnAndRcs: (
+    owner: 'player' | 'enemy',
+    burn01: number,
+    rcsPitch: number,
+    rcsYaw: number,
+    rcsIntensity: number,
+    avoidObs: boolean,
+    isEjecting: boolean,
+    elapsedSec: number
+  ) => void;
 }
 
 /**
@@ -300,7 +311,7 @@ export interface TorpedoMeshVisual {
  *  - 4 forward diagonal micro-RCS pods (each holding 2x2 quad nozzles)
  *  - 2 amber/copper hazard collar bands + longitudinal launch-rail ribs
  *  - 4 aft corner finlet fairings & flared concentric aft drive bell
- *  - Main drive plume cone + 4 radial micro-RCS puffer cones
+ *  - 2-layer Expanse micro-Epstein torch plume + 4 directionally fired supersonic vapor RCS jets
  */
 export function createTorpedoMeshGroup(
   shared: {
@@ -312,14 +323,17 @@ export function createTorpedoMeshGroup(
     rcsPodGeo: THREE.BufferGeometry;
     finGeo: THREE.BufferGeometry;
     bellGeo: THREE.BufferGeometry;
-    plumeGeo: THREE.BufferGeometry;
+    plumeOuterGeo: THREE.BufferGeometry;
+    plumeCoreGeo: THREE.BufferGeometry;
     rcsJetGeo: THREE.BufferGeometry;
     darkMat: THREE.Material;
     hazardMat: THREE.Material;
     lensMat: THREE.Material;
-    plumePlayerMat: THREE.MeshBasicMaterial;
-    plumeEnemyMat: THREE.MeshBasicMaterial;
-    rcsJetMat: THREE.MeshBasicMaterial;
+    plumePlayerOuterMat: THREE.Material;
+    plumePlayerCoreMat: THREE.Material;
+    plumeEnemyOuterMat: THREE.Material;
+    plumeEnemyCoreMat: THREE.Material;
+    rcsJetMat: THREE.Material;
   },
   disposables: Array<{ dispose: () => void }>
 ): TorpedoMeshVisual {
@@ -356,7 +370,8 @@ export function createTorpedoMeshGroup(
     root.add(rail);
   }
 
-  // 4 forward diagonal micro-RCS thruster pods + puffer jet cones
+  // 4 forward diagonal micro-RCS thruster pods + supersonic vapor puffer cones
+  // Angles: i=0 (+45 deg, +X +Y), i=1 (+135 deg, -X +Y), i=2 (+225 deg, -X -Y), i=3 (+315 deg, +X -Y)
   const rcsJets: THREE.Mesh[] = [];
   for (let i = 0; i < 4; i++) {
     const ang = Math.PI * 0.25 + (i / 4) * Math.PI * 2;
@@ -366,7 +381,7 @@ export function createTorpedoMeshGroup(
     root.add(pod);
 
     const jet = new THREE.Mesh(shared.rcsJetGeo, shared.rcsJetMat);
-    jet.position.set(Math.cos(ang) * 0.92, Math.sin(ang) * 0.92, -2.05);
+    jet.position.set(Math.cos(ang) * 0.88, Math.sin(ang) * 0.88, -2.05);
     jet.rotation.z = ang - Math.PI / 2;
     jet.visible = false;
     root.add(jet);
@@ -387,43 +402,92 @@ export function createTorpedoMeshGroup(
   bell.position.z = 3.25;
   root.add(bell);
 
-  // Main drive plume
-  const mainPlume = new THREE.Mesh(shared.plumeGeo, shared.plumePlayerMat);
-  mainPlume.position.z = 4.2;
-  root.add(mainPlume);
+  // 2-layer Expanse micro-Epstein drive plume (outer plasma lance + white-hot diamond core)
+  const mainPlumeGroup = new THREE.Group();
+  mainPlumeGroup.position.z = 3.92;
+  const mainPlumeOuter = new THREE.Mesh(shared.plumeOuterGeo, shared.plumePlayerOuterMat);
+  const mainPlumeCore = new THREE.Mesh(shared.plumeCoreGeo, shared.plumePlayerCoreMat);
+  mainPlumeGroup.add(mainPlumeOuter, mainPlumeCore);
+  root.add(mainPlumeGroup);
 
-  // Scale slightly above real size so torpedoes remain visually legible across 1,000+ m arena combat
-  root.scale.setScalar(1.35);
+  // 20% smaller overall length (1.35 * 0.8 = 1.08) and half as skinny radially (1.08 * 0.5 = 0.54)
+  root.scale.set(0.54, 0.54, 1.08);
+
+  const jetDirs: Array<[number, number]> = [
+    [0.707, 0.707],   // +X +Y
+    [-0.707, 0.707],  // -X +Y
+    [-0.707, -0.707], // -X -Y
+    [0.707, -0.707],  // +X -Y
+  ];
 
   const setBurnAndRcs = (
     owner: 'player' | 'enemy',
     burn01: number,
+    rcsPitch: number,
+    rcsYaw: number,
     rcsIntensity: number,
     avoidObs: boolean,
+    isEjecting: boolean,
     elapsedSec: number
   ) => {
     hullMat.color.setHex(owner === 'enemy' ? 0x64748b : 0xb8c4d4);
-    mainPlume.material = owner === 'enemy' ? shared.plumeEnemyMat : shared.plumePlayerMat;
-    const flicker = 0.85 + 0.3 * Math.sin(elapsedSec * 58);
-    if (burn01 > 0.05) {
-      mainPlume.visible = true;
-      const len = (0.55 + burn01 * 2.1) * flicker;
-      const rad = 0.75 + burn01 * 0.45;
-      mainPlume.scale.set(rad, rad, len);
+    mainPlumeOuter.material =
+      owner === 'enemy' ? shared.plumeEnemyOuterMat : shared.plumePlayerOuterMat;
+    mainPlumeCore.material =
+      owner === 'enemy' ? shared.plumeEnemyCoreMat : shared.plumePlayerCoreMat;
+
+    const flicker = 0.9 + 0.2 * Math.sin(elapsedSec * 64);
+    if (isEjecting) {
+      // Cold-gas eject puff before Epstein torch ignites
+      mainPlumeGroup.visible = true;
+      mainPlumeOuter.visible = false;
+      mainPlumeCore.visible = true;
+      mainPlumeCore.scale.set(1.15, 1.15, 0.42 * flicker);
+    } else if (burn01 > 0.05) {
+      mainPlumeGroup.visible = true;
+      mainPlumeOuter.visible = true;
+      mainPlumeCore.visible = true;
+      const len = (0.72 + burn01 * 2.15) * flicker;
+      const rad = 0.85 + burn01 * 0.45;
+      mainPlumeOuter.scale.set(rad, rad, len);
+      mainPlumeCore.scale.set(rad * 0.9, rad * 0.9, len * 0.72);
     } else {
-      mainPlume.visible = false;
+      mainPlumeGroup.visible = false;
     }
 
-    const rcsActive = rcsIntensity > 0.12 || avoidObs;
+    // Fire only the forward micro-RCS nozzles opposing the desired turn vector
+    const demandMag = Math.hypot(rcsYaw, rcsPitch);
+    const anyRcs = rcsIntensity > 0.08 || demandMag > 0.06 || avoidObs || isEjecting;
     for (let i = 0; i < rcsJets.length; i++) {
       const jet = rcsJets[i];
-      jet.visible = rcsActive;
-      if (rcsActive) {
-        const s = (0.65 + rcsIntensity * 1.15) * (0.8 + 0.3 * Math.sin(elapsedSec * 44 + i));
-        jet.scale.set(0.9, s, 0.9);
+      if (!anyRcs) {
+        jet.visible = false;
+        continue;
+      }
+      const [dx, dy] = jetDirs[i];
+      // Opposite exhaust produces +yaw/+pitch torque
+      const dirStrength = isEjecting
+        ? 0.45
+        : Math.max(0, -(rcsYaw * dx + rcsPitch * dy)) * 1.45 + (avoidObs ? 0.55 : 0);
+      const fireAmt = Math.min(1.4, Math.max(0, dirStrength * Math.max(0.55, rcsIntensity)));
+      const show = fireAmt > 0.14 || (isEjecting && i % 2 === 0);
+      jet.visible = show;
+      if (show) {
+        const pulse = 0.84 + 0.32 * Math.sin(elapsedSec * 58 + i * 1.9);
+        const sLen = (0.75 + fireAmt * 1.35) * pulse;
+        const sRad = 0.95 + fireAmt * 0.45;
+        jet.scale.set(sRad, sLen, sRad);
       }
     }
   };
 
-  return { root, mainPlume, rcsJets, hullMat, setBurnAndRcs };
+  return {
+    root,
+    mainPlumeGroup,
+    mainPlumeOuter,
+    mainPlumeCore,
+    rcsJets,
+    hullMat,
+    setBurnAndRcs,
+  };
 }

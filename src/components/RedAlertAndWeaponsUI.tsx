@@ -81,14 +81,14 @@ export const RedAlertOverlay: React.FC<RedAlertOverlayProps> = ({
       aria-live="assertive"
       className="pointer-events-none fixed inset-0 z-15 overflow-hidden"
     >
-      {/* Subtle pulsing corner tint scrim for missile/critical stages */}
+      {/* Subtle pulsing corner tint scrim (radial gradient opacity only — zero full-screen box-shadow repaint) */}
       {isMissile && (
         <div
           className={`fixed inset-0 ${isCritical ? 'animate-pulse' : ''}`}
           style={{
-            boxShadow: isCritical
-              ? 'inset 0 0 110px rgba(239, 68, 68, 0.42)'
-              : 'inset 0 0 75px rgba(244, 63, 94, 0.25)',
+            background: isCritical
+              ? 'radial-gradient(ellipse at center, transparent 42%, rgba(239, 68, 68, 0.34) 100%)'
+              : 'radial-gradient(ellipse at center, transparent 52%, rgba(244, 63, 94, 0.22) 100%)',
           }}
         />
       )}
@@ -145,7 +145,7 @@ export const RedAlertOverlay: React.FC<RedAlertOverlayProps> = ({
       {/* Top-Center Futuristic "ALERT" Readout Banner */}
       <div className="fixed left-1/2 top-16 sm:top-20 -translate-x-1/2 flex flex-col items-center">
         <div
-          className={`flex items-center gap-3 rounded-sm border px-5 py-1.5 backdrop-blur-xs ${borderClass} ${
+          className={`flex items-center gap-3 rounded-sm border px-5 py-1.5 ${borderClass} ${
             isCritical ? 'animate-pulse' : ''
           }`}
           style={{ backgroundColor: bgStyle }}

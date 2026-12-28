@@ -51,16 +51,24 @@ import {
   EnemyMissileShip,
   Level2State,
   LevelId,
+  PdcHardpointOverride,
   SHIP_COLLISION_RADIUS_M,
   createInitialLevel2State,
   createLevel1Obstacles,
   stepLevel2Simulation,
 } from './level2System';
+
 import {
   RotatingStationConfig,
   checkStationCollision,
   createLevel1TychoStation,
 } from './stationHazard';
+
+export interface ShipWeaponMuzzleProfile {
+  cannonMuzzlesLocal: Vec3[];
+  torpedoMuzzlesLocal: Vec3[];
+  pdcHardpointOverrides: PdcHardpointOverride[];
+}
 
 export interface FlightControlInput {
   /** -1 (aft retro) to +1 (main forward) */
@@ -161,6 +169,8 @@ export interface FlightSimulationState {
   station: RotatingStationConfig | null;
   /** Unified ship weapons, hull integrity, 4 deployable PDCs, bow smart torpedo tube & alert state */
   level2: Level2State;
+  /** Optional blueprint-derived ship-local weapon muzzle overrides */
+  weaponMuzzles?: ShipWeaponMuzzleProfile;
 }
 
 export const INITIAL_ORBITAL_GATES: Array<{ label: string; worldPosition: DoubleVector3; radiusMeters: number }> = [
@@ -205,7 +215,8 @@ function createDroneTargetEnemies(targets: TargetDrone[]): EnemyMissileShip[] {
 
 export function createInitialFlightState(
   config: CorvetteConfig = DEFAULT_CORVETTE_CONFIG,
-  levelId: LevelId = 1
+  levelId: LevelId = 1,
+  weaponMuzzles?: ShipWeaponMuzzleProfile
 ): FlightSimulationState {
   const propellantKg = config.propellantTank.maxPropellantKg;
   const massProps = calculateShipMassProperties(config, propellantKg);
@@ -225,6 +236,7 @@ export function createInitialFlightState(
     levelId,
     station,
     level2: unifiedWeapons,
+    weaponMuzzles,
     floatingOrigin: createFloatingOriginState({ x: 0, y: 0, z: 0 }),
     velocityWorld: { x: 0, y: 0, z: 0 },
     angularVelocityLocal: { x: 0, y: 0, z: 0 },
@@ -500,20 +512,27 @@ export function stepFlightSimulation(
       }
     }
 
-    // Critically-damped inertia-matched angular rate controller: fast slew, zero overshoot/jitter
+    // Critically-damped inertia-matched angular rate controller: crisp slew, smooth settle, zero buzz/overshoot
     const inertiaNow = state.massProps.inertiaTensorDiag;
     const solveAxisCmd = (err: number, omega: number, axisInertia: number, axisMaxTorque: number) => {
-      if (Math.abs(err) < 0.0022 && Math.abs(omega) < 0.015) return 0;
+      const absErr = Math.abs(err);
+      if (absErr < 0.0012 && Math.abs(omega) < 0.008) return 0;
       const alphaMax = Math.max(0.2, axisMaxTorque / Math.max(1, axisInertia));
       // Parabolic braking envelope prevents overshoot when snapping onto cursor
-      const maxSlewRadS = isBehind ? 4.4 : 3.4;
+      const maxSlewRadS = isBehind ? 4.2 : 3.2;
+      const linearTaper = absErr < 0.04 ? absErr / 0.04 : 1;
       const desiredOmega = clamp(
-        Math.sign(err) * Math.min(maxSlewRadS, Math.sqrt(2 * alphaMax * 0.52 * Math.abs(err)), Math.abs(err) * 6.5),
+        Math.sign(err) *
+          Math.min(
+            maxSlewRadS,
+            Math.sqrt(2 * alphaMax * 0.42 * absErr),
+            absErr * (3.2 + 2.4 * linearTaper)
+          ),
         -maxSlewRadS,
         maxSlewRadS
       );
       const omegaErr = desiredOmega - omega;
-      const desiredAlpha = omegaErr * 9.5;
+      const desiredAlpha = omegaErr * 6.8;
       return clamp((desiredAlpha * axisInertia) / Math.max(1, axisMaxTorque), -1, 1);
     };
 
@@ -672,16 +691,17 @@ export function stepFlightSimulation(
     status: bioUpdate.status,
   };
 
-  // 8. Thruster VFX intensity state (responsive threshold for crisp Expanse RCS puffs)
+  // 8. Thruster VFX intensity state (proportional threshold for crisp 5,000 N/nozzle RCS puffs)
   const totalZ = netForceLocal.z;
+  const rcsVisThresh = Math.max(120, rcsMax * 0.02);
   state.thrusterVisuals = {
     mainDriveIntensity: mainVisual,
-    rcsForward: totalZ > 1500 ? clamp(totalZ / rcsMax, 0, 1.25) : 0,
-    rcsAft: totalZ < -1500 && mainVisual < 0.05 ? clamp(-totalZ / rcsMax, 0, 1.25) : 0,
-    rcsLeft: netForceLocal.x > 1500 ? clamp(netForceLocal.x / rcsMax, 0, 1.25) : 0,
-    rcsRight: netForceLocal.x < -1500 ? clamp(-netForceLocal.x / rcsMax, 0, 1.25) : 0,
-    rcsUp: netForceLocal.y < -1500 ? clamp(-netForceLocal.y / rcsMax, 0, 1.25) : 0,
-    rcsDown: netForceLocal.y > 1500 ? clamp(netForceLocal.y / rcsMax, 0, 1.25) : 0,
+    rcsForward: totalZ > rcsVisThresh ? clamp(totalZ / rcsMax, 0, 1.25) : 0,
+    rcsAft: totalZ < -rcsVisThresh && mainVisual < 0.05 ? clamp(-totalZ / rcsMax, 0, 1.25) : 0,
+    rcsLeft: netForceLocal.x > rcsVisThresh ? clamp(netForceLocal.x / rcsMax, 0, 1.25) : 0,
+    rcsRight: netForceLocal.x < -rcsVisThresh ? clamp(-netForceLocal.x / rcsMax, 0, 1.25) : 0,
+    rcsUp: netForceLocal.y < -rcsVisThresh ? clamp(-netForceLocal.y / rcsMax, 0, 1.25) : 0,
+    rcsDown: netForceLocal.y > rcsVisThresh ? clamp(netForceLocal.y / rcsMax, 0, 1.25) : 0,
     rcsPitch: clamp(torqueLocal.x / maxTorque.x, -1, 1),
     rcsYaw: clamp(torqueLocal.y / maxTorque.y, -1, 1),
     rcsRoll: clamp(torqueLocal.z / maxTorque.z, -1, 1),
@@ -737,6 +757,8 @@ export function stepFlightSimulation(
     togglePdc: Boolean(effectiveInput.togglePdc),
     elapsedSec: state.elapsedSeconds,
     dt,
+    torpedoMuzzleOffsetsLocal: state.weaponMuzzles?.torpedoMuzzlesLocal,
+    pdcHardpointOverrides: state.weaponMuzzles?.pdcHardpointOverrides,
   });
 
   if (
@@ -839,7 +861,8 @@ export function stepFlightSimulation(
     false,
     effectiveInput.manualAimWorldPoint ?? null,
     state.elapsedSeconds,
-    dt
+    dt,
+    state.weaponMuzzles?.cannonMuzzlesLocal
   );
   state.lastCombatEvent = {
     fired: l2Res.event.pdcShotsCount > 0,

@@ -13,8 +13,12 @@ import {
   UnitySpecModal,
 } from './components/GameModals';
 import { BlueprintModal } from './components/BlueprintModal';
+import { ShipBuilderView } from './components/ShipBuilderView';
+import { STARTER_SHIP_PRESETS, type ShipBlueprint } from './sim/shipBuilder';
 import {
   DEFAULT_CORVETTE_CONFIG,
+  EPSTEIN_DRIVE_SPEC,
+  RCS_THRUSTER_NEWTONS_PER_NOZZLE,
   calculateShipMassProperties,
 } from './sim/shipModules';
 import type { LevelId } from './sim/level2System';
@@ -84,6 +88,24 @@ const INITIAL_TELEMETRY: HudTelemetrySnapshot = {
   elapsedSeconds: 0,
   courseClearTimeSec: null,
   levelId: 1,
+  epstein: {
+    ratedThrustN: EPSTEIN_DRIVE_SPEC.ratedThrustN,
+    specificImpulseSec: EPSTEIN_DRIVE_SPEC.specificImpulseSec,
+    exhaustVelocityMps: EPSTEIN_DRIVE_SPEC.exhaustVelocityMps,
+    exhaustVelocityPctC: EPSTEIN_DRIVE_SPEC.exhaustVelocityPctC,
+    fusionType: EPSTEIN_DRIVE_SPEC.fusionType,
+    pulseRateHz: 0,
+    massFlowKgPerSec: 0,
+    ratedMassFlowKgPerSec: EPSTEIN_DRIVE_SPEC.massFlowRateKgPerSec,
+    thrustPowerTw: 0,
+    ratedThrustPowerTw: EPSTEIN_DRIVE_SPEC.thrustPowerTw,
+    totalPowerOutputTw: EPSTEIN_DRIVE_SPEC.totalPowerOutputTw,
+    dryTwr:
+      EPSTEIN_DRIVE_SPEC.ratedThrustN /
+      (Math.max(1, INITIAL_MASS_PROPS.dryMassKg) * 9.80665),
+    rcsPerNozzleN: RCS_THRUSTER_NEWTONS_PER_NOZZLE,
+    rcsAxisThrustN: DEFAULT_CORVETTE_CONFIG.rcs.translationThrustN,
+  },
   level2: null,
 };
 
@@ -104,39 +126,62 @@ export default function App() {
   const [completionSnapshot, setCompletionSnapshot] = useState<HudTelemetrySnapshot | null>(null);
   const [showUnitySpec, setShowUnitySpec] = useState(false);
   const [showBlueprint, setShowBlueprint] = useState(false);
+  const [showShipyard, setShowShipyard] = useState(false);
+  const [activeShipBlueprint, setActiveShipBlueprint] = useState<ShipBlueprint>(
+    () => STARTER_SHIP_PRESETS[0]
+  );
 
   const actionsRef = useRef<FlightActionsHandle | null>(null);
 
   // Mirror game state to document.body.dataset.state for deterministic state tracking
   useEffect(() => {
-    document.body.dataset.state = gameState;
-  }, [gameState]);
+    document.body.dataset.state = showShipyard ? 'shipyard' : gameState;
+  }, [gameState, showShipyard]);
 
   const handleSelectLevel = useCallback((level: LevelId) => {
     setSelectedLevel(level);
-    actionsRef.current?.resetFlight(level);
-  }, []);
+    actionsRef.current?.resetFlight(level, activeShipBlueprint);
+  }, [activeShipBlueprint]);
 
   const startPlaying = useCallback(() => {
     if (document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
     }
-    actionsRef.current?.resetFlight(selectedLevel);
+    actionsRef.current?.resetFlight(selectedLevel, activeShipBlueprint);
     setShowUnitySpec(false);
     setShowBlueprint(false);
+    setShowShipyard(false);
     setCompletionSnapshot(null);
     document.body.dataset.state = 'playing';
     setGameState('playing');
-  }, [selectedLevel]);
+  }, [selectedLevel, activeShipBlueprint]);
 
   const handleRestart = useCallback(() => {
-    actionsRef.current?.resetFlight(selectedLevel);
+    actionsRef.current?.resetFlight(selectedLevel, activeShipBlueprint);
     setShowUnitySpec(false);
     setShowBlueprint(false);
+    setShowShipyard(false);
     setCompletionSnapshot(null);
     document.body.dataset.state = 'playing';
     setGameState('playing');
-  }, [selectedLevel]);
+  }, [selectedLevel, activeShipBlueprint]);
+
+  const handleDeployShip = useCallback(
+    (blueprint: ShipBlueprint) => {
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
+      setActiveShipBlueprint(blueprint);
+      setShowShipyard(false);
+      setShowUnitySpec(false);
+      setShowBlueprint(false);
+      setCompletionSnapshot(null);
+      actionsRef.current?.resetFlight(selectedLevel, blueprint);
+      document.body.dataset.state = 'playing';
+      setGameState('playing');
+    },
+    [selectedLevel]
+  );
 
   const handlePauseToggle = useCallback(() => {
     setGameState((prev) => {
@@ -158,7 +203,7 @@ export default function App() {
 
   // Bind Enter / Space on Title Screen to launch flight
   useEffect(() => {
-    if (gameState !== 'title' || showUnitySpec || showBlueprint) return;
+    if (gameState !== 'title' || showUnitySpec || showBlueprint || showShipyard) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Enter' || e.code === 'Space') {
         e.preventDefault();
@@ -167,34 +212,41 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [gameState, showUnitySpec, showBlueprint, startPlaying]);
+  }, [gameState, showUnitySpec, showBlueprint, showShipyard, startPlaying]);
 
   return (
     <main className="relative h-screen w-screen overflow-hidden bg-[#05080f]">
       <FlightSceneCanvas
-        gameState={gameState}
+        gameState={showShipyard ? 'paused' : gameState}
         levelId={selectedLevel}
+        activeShipBlueprint={activeShipBlueprint}
         onTelemetry={setTelemetry}
         onCourseComplete={handleCourseComplete}
         onPauseToggle={handlePauseToggle}
         actionsRef={actionsRef}
       />
 
-      {gameState === 'title' && (
+      {gameState === 'title' && !showShipyard && (
         <TitleScreen
           selectedLevel={selectedLevel}
+          activeShipName={activeShipBlueprint.name}
           onSelectLevel={handleSelectLevel}
           onStart={startPlaying}
+          onOpenShipyard={() => setShowShipyard(true)}
           onOpenSpec={() => setShowUnitySpec(true)}
           onOpenBlueprint={() => setShowBlueprint(true)}
         />
       )}
 
-      {gameState === 'playing' && (
+      {gameState === 'playing' && !showShipyard && (
         <FlightHUD
           telemetry={telemetry}
           actionsRef={actionsRef}
           onPause={() => setGameState('paused')}
+          onOpenShipyard={() => {
+            setGameState('paused');
+            setShowShipyard(true);
+          }}
           onOpenBlueprint={() => {
             setGameState('paused');
             setShowBlueprint(true);
@@ -202,7 +254,7 @@ export default function App() {
         />
       )}
 
-      {gameState === 'paused' && (
+      {gameState === 'paused' && !showShipyard && (
         <PauseModal
           levelId={selectedLevel}
           onResume={() => {
@@ -213,23 +265,32 @@ export default function App() {
           }}
           onRestart={handleRestart}
           onReturnToTitle={() => {
-            actionsRef.current?.resetFlight(selectedLevel);
+            actionsRef.current?.resetFlight(selectedLevel, activeShipBlueprint);
             setGameState('title');
           }}
+          onOpenShipyard={() => setShowShipyard(true)}
           onOpenSpec={() => setShowUnitySpec(true)}
           onOpenBlueprint={() => setShowBlueprint(true)}
         />
       )}
 
-      {gameState === 'gameover' && completionSnapshot && (
+      {gameState === 'gameover' && completionSnapshot && !showShipyard && (
         <CourseCompleteModal
           snapshot={completionSnapshot}
           onPlayAgain={handleRestart}
           onContinueFreeFlight={() => setGameState('playing')}
           onReturnToTitle={() => {
-            actionsRef.current?.resetFlight(selectedLevel);
+            actionsRef.current?.resetFlight(selectedLevel, activeShipBlueprint);
             setGameState('title');
           }}
+        />
+      )}
+
+      {showShipyard && (
+        <ShipBuilderView
+          initialBlueprint={activeShipBlueprint}
+          onDeployShip={handleDeployShip}
+          onClose={() => setShowShipyard(false)}
         />
       )}
 
