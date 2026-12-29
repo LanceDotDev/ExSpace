@@ -63,6 +63,15 @@ import {
   checkStationCollision,
   createLevel1TychoStation,
 } from './stationHazard';
+import {
+  DamageModuleState,
+  WARHEAD_SPECS,
+  buildEnemyCorvetteDamageZones,
+  computeSubsystemMultipliers,
+  createShipBreakupChunks,
+  resolveKineticImpact,
+  worldRayToLocal,
+} from './damageSystem';
 
 export interface ShipWeaponMuzzleProfile {
   cannonMuzzlesLocal: Vec3[];
@@ -109,6 +118,10 @@ export interface FlightControlInput {
   reloadPdc?: boolean;
   /** Level 2: Toggle 40mm deployable PDC auto-defense system ON/OFF (1) */
   togglePdc?: boolean;
+  /** Cycle torpedo warhead payload (2) */
+  cycleWarhead?: boolean;
+  /** Toggle PDC fire mode: rotary stream vs close-in shotgun burst (3) */
+  togglePdcMode?: boolean;
 }
 
 export interface OrbitalGate {
@@ -210,24 +223,27 @@ function createDroneTargetEnemies(targets: TargetDrone[]): EnemyMissileShip[] {
     missilesRemaining: 0,
     maxMissiles: 0,
     coverObstacleId: null,
+    damageZones: buildEnemyCorvetteDamageZones(t.maxHp / 150),
   }));
 }
 
 export function createInitialFlightState(
   config: CorvetteConfig = DEFAULT_CORVETTE_CONFIG,
   levelId: LevelId = 1,
-  weaponMuzzles?: ShipWeaponMuzzleProfile
+  weaponMuzzles?: ShipWeaponMuzzleProfile,
+  playerDamageZones?: DamageModuleState[]
 ): FlightSimulationState {
   const propellantKg = config.propellantTank.maxPropellantKg;
   const massProps = calculateShipMassProperties(config, propellantKg);
   const targets = createInitialTargets();
   const unifiedWeapons =
     levelId === 2
-      ? createInitialLevel2State({ isCombatArena: true })
+      ? createInitialLevel2State({ isCombatArena: true, playerDamageZones })
       : createInitialLevel2State({
           isCombatArena: false,
           obstacles: createLevel1Obstacles(),
           enemies: createDroneTargetEnemies(targets),
+          playerDamageZones,
         });
   const station = levelId === 1 ? createLevel1TychoStation() : null;
 
@@ -329,6 +345,8 @@ const UNCONSCIOUS_CUTOUT_INPUT: Readonly<FlightControlInput> = {
   cycleTarget: false,
   reloadPdc: false,
   togglePdc: false,
+  cycleWarhead: false,
+  togglePdcMode: false,
 };
 
 const PILOT_SEAT_SAFE_FORCE_FACTOR = 0.72;
@@ -374,12 +392,16 @@ export function stepFlightSimulation(
   let mainVisual = 0;
   let propellantBurnKg = 0;
 
+  const subsystems = computeSubsystemMultipliers(state.level2.playerDamageZones);
+  const driveScale = subsystems.driveThrustScale;
+  const rcsScale = subsystems.rcsThrustScale;
+
   if (hasPropellant && conscious) {
     if (allowOverburn) {
-      const targetG = mainDrive.overburnG;
+      const targetG = mainDrive.overburnG * driveScale;
       const thrustMag = targetG * STANDARD_GRAVITY_MPS2 * mass;
       mainForceZ = -thrustMag; // Forward is -Z
-      mainVisual = 1.48;
+      mainVisual = 1.48 * driveScale;
       propellantBurnKg += mainDrive.overburnRateKgPerSec * dt;
       // Keep spool primed so releasing Shift into W stays at peak normal 2.0 G
       state.normalThrottleRamp01 = 1;
@@ -388,10 +410,10 @@ export function stepFlightSimulation(
       const rampSec = Math.max(0.1, mainDrive.nominalRampSeconds);
       const ramp = clamp(state.normalThrottleRamp01, 0, 1);
       const targetG =
-        mainDrive.nominalStartG + (mainDrive.nominalPeakG - mainDrive.nominalStartG) * ramp;
+        (mainDrive.nominalStartG + (mainDrive.nominalPeakG - mainDrive.nominalStartG) * ramp) * driveScale;
       const thrustMag = targetG * cmd * STANDARD_GRAVITY_MPS2 * mass;
       mainForceZ = -thrustMag; // Forward is -Z
-      mainVisual = (0.38 + 0.62 * ramp) * cmd;
+      mainVisual = (0.38 + 0.62 * ramp) * cmd * driveScale;
       const gFraction = targetG / Math.max(0.1, mainDrive.nominalPeakG);
       propellantBurnKg += mainDrive.nominalBurnRateKgPerSec * gFraction * cmd * dt;
       state.normalThrottleRamp01 = clamp(ramp + dt / rampSec, 0, 1);
@@ -409,8 +431,8 @@ export function stepFlightSimulation(
     state.normalThrottleRamp01 = 0;
   }
 
-  // Lateral & vertical RCS translation
-  const rcsMax = config.rcs.translationThrustN;
+  // Lateral & vertical RCS translation (scaled by live RCS module health)
+  const rcsMax = config.rcs.translationThrustN * rcsScale;
   let rcsForceX = hasPropellant ? clamp(effectiveInput.strafeRight, -1, 1) * rcsMax : 0;
   let rcsForceY = hasPropellant ? clamp(effectiveInput.strafeUp, -1, 1) * rcsMax : 0;
   let rcsForceZ = 0;
@@ -541,9 +563,9 @@ export function stepFlightSimulation(
   }
 
   let torqueLocal: Vec3 = {
-    x: hasPropellant ? pitchInput * maxTorque.x : 0,
-    y: hasPropellant ? yawInput * maxTorque.y : 0,
-    z: hasPropellant ? clamp(effectiveInput.roll, -1, 1) * maxTorque.z : 0,
+    x: hasPropellant ? pitchInput * maxTorque.x * rcsScale : 0,
+    y: hasPropellant ? (yawInput + subsystems.yawTorqueBias) * maxTorque.y * rcsScale : 0,
+    z: hasPropellant ? (clamp(effectiveInput.roll, -1, 1) + subsystems.rollTorqueBias) * maxTorque.z * rcsScale : 0,
   };
 
   const inertia = state.massProps.inertiaTensorDiag;
@@ -581,7 +603,10 @@ export function stepFlightSimulation(
     propellantBurnKg += config.rcs.burnRateKgPerSec * 0.35 * Math.min(1.5, torqueNorm) * dt;
   }
 
-  // 4. Propellant burn m(t) and live CoM / Inertia update (skip recomputation while coasting)
+  // 4. Propellant burn m(t) (plus venting cryo leak if fuel tanks damaged!) and live CoM / Inertia update
+  if (subsystems.propellantLeakKgPerSec > 0 && hasPropellant) {
+    propellantBurnKg += subsystems.propellantLeakKgPerSec * dt;
+  }
   if (propellantBurnKg > 0 && state.propellantKg > 0) {
     state.propellantKg = Math.max(0, state.propellantKg - propellantBurnKg);
     state.massProps = calculateShipMassProperties(config, state.propellantKg);
@@ -751,10 +776,13 @@ export function stepFlightSimulation(
     gVectorLocal: state.pilotG.gVector,
     manualAimWorldPoint: effectiveInput.manualAimWorldPoint ?? null,
     fireManualPdc: Boolean(effectiveInput.fireTurret),
-    launchTorpedo: Boolean(effectiveInput.launchTorpedo || effectiveInput.fireRockets),
+    launchTorpedo:
+      !subsystems.torpedoDisabled && Boolean(effectiveInput.launchTorpedo || effectiveInput.fireRockets),
     cycleTarget: Boolean(effectiveInput.cycleTarget),
     reloadPdc: Boolean(effectiveInput.reloadPdc),
     togglePdc: Boolean(effectiveInput.togglePdc),
+    cycleWarhead: Boolean(effectiveInput.cycleWarhead),
+    togglePdcMode: Boolean(effectiveInput.togglePdcMode),
     elapsedSec: state.elapsedSeconds,
     dt,
     torpedoMuzzleOffsetsLocal: state.weaponMuzzles?.torpedoMuzzlesLocal,
@@ -815,14 +843,67 @@ export function stepFlightSimulation(
           const momentumKns = impulseNs / 1000;
           const dmg = Math.max(8, Math.round(momentumKns * COLLISION_DAMAGE_PER_KNS * 100));
           state.level2.hullHp = Math.max(0, state.level2.hullHp - dmg);
+          const localImpact = worldRayToLocal(
+            stationHit.contactWorldPos,
+            {
+              x: -stationHit.normalWorld.x,
+              y: -stationHit.normalWorld.y,
+              z: -stationHit.normalWorld.z,
+            },
+            shipTrueStation,
+            state.orientation
+          );
+          const sRes = resolveKineticImpact({
+            zones: state.level2.playerDamageZones,
+            entryOriginLocal: localImpact.originLocal,
+            dirLocal: localImpact.dirLocal,
+            warhead: {
+              ...WARHEAD_SPECS.ap_penetrator,
+              baseDamage: Math.max(40, dmg * 0.9),
+              armorPenMm: 300,
+              spallRayCount: 10,
+              maxLayers: 2,
+              fireChance: dmg > 90 ? 0.6 : 0.2,
+            },
+            targetKind: 'player',
+            targetId: -1,
+            targetName: 'Player Corvette',
+            attackerName: stationHit.partLabel,
+            weaponName: `Station Impact (${Math.round(closingSpeed)} m/s)`,
+            targetWorldPos: shipTrueStation,
+            targetOrientation: state.orientation,
+            targetVelWorld: state.velocityWorld,
+            timestampSec: state.elapsedSeconds,
+            replayId: state.level2.nextReplayId++,
+            rngSeed: state.level2.rngSeed++,
+          });
+          l2Res.event.newPlayerHitReplay = sRes.replay;
+          l2Res.event.pendingDebrisChunks.push(...sRes.debrisChunks);
+          state.level2.playerHitHistory = [sRes.replay, ...state.level2.playerHitHistory.slice(0, 5)];
           if (state.level2.hullHp <= 0) {
             state.level2.playerDestroyed = true;
+            state.level2.playerDeathReplay = { ...sRes.replay, fatal: true };
+            state.level2.playerDeathCause = `Destroyed by collision with ${stationHit.partLabel}`;
+            l2Res.event.pendingDebrisChunks.push(
+              ...createShipBreakupChunks(
+                state.level2.playerDamageZones,
+                shipTrueStation,
+                state.orientation,
+                state.velocityWorld,
+                state.level2.rngSeed++
+              )
+            );
           }
           state.level2.collisionShakeTimerSec = 0.42;
           l2Res.event.playerCollision = true;
           l2Res.event.collisionMomentumNs += impulseNs;
           l2Res.event.collisionDamageHp += dmg;
           l2Res.event.explosionPositions.push({ ...stationHit.contactWorldPos });
+          l2Res.event.pendingExplosions.push({
+            worldPos: { ...stationHit.contactWorldPos },
+            kind: 'hull_breach',
+            radiusM: 18,
+          });
           state.level2.lastEventLabel = `Impact ${stationHit.partLabel} · -${dmg} HP (${Math.round(closingSpeed)} m/s)`;
           state.level2.lastEventTimerSec = 2.2;
         }
@@ -921,20 +1002,70 @@ export function stepFlightSimulation(
       const r = enemy.radiusMeters + 2.2;
       if (segmentToPointDistSq(p.prevWorldPosition, p.worldPosition, enemy.worldPosition) <= r * r) {
         p.active = false;
+        const localRay = worldRayToLocal(
+          p.prevWorldPosition,
+          p.velocityWorld,
+          enemy.worldPosition,
+          enemy.orientation
+        );
+        const railRes = resolveKineticImpact({
+          zones: enemy.damageZones,
+          entryOriginLocal: localRay.originLocal,
+          dirLocal: localRay.dirLocal,
+          warhead: {
+            ...WARHEAD_SPECS.tungsten_dart,
+            baseDamage: p.damage,
+            armorPenMm: 380,
+            spallRayCount: 14,
+            maxLayers: 4,
+            fireChance: 0.42,
+          },
+          targetKind: 'enemy',
+          targetId: enemy.id,
+          targetName: enemy.name,
+          attackerName: 'Player Corvette',
+          weaponName: 'Bow Railgun Slug',
+          targetWorldPos: enemy.worldPosition,
+          targetOrientation: enemy.orientation,
+          targetVelWorld: enemy.velocityWorld,
+          timestampSec: state.elapsedSeconds,
+          replayId: state.level2.nextReplayId++,
+          rngSeed: state.level2.rngSeed++,
+        });
         enemy.hp = Math.max(0, enemy.hp - p.damage);
-        enemy.hitFlashTimerSec = 0.12;
+        enemy.hitFlashTimerSec = 0.14;
         l2Res.event.enemyHit = true;
         l2Res.event.explosionPositions.push({ ...enemy.worldPosition });
-        if (enemy.hp <= 0) {
+        l2Res.event.pendingExplosions.push({
+          worldPos: { ...p.worldPosition },
+          kind: railRes.secondaryExplosionKind ?? 'ap_penetration',
+          radiusM: 12,
+        });
+        l2Res.event.pendingDebrisChunks.push(...railRes.debrisChunks);
+        state.level2.lastEnemyReplay = railRes.replay;
+        l2Res.event.newEnemyReplay = railRes.replay;
+        if (enemy.hp <= 0 || railRes.fatal) {
+          enemy.hp = 0;
           enemy.destroyed = true;
-          enemy.koTimerSec = 0.65;
+          enemy.koTimerSec = 0.85;
           state.level2.enemiesDestroyed += 1;
           l2Res.event.enemyDestroyed = true;
-          state.level2.lastEventLabel = `Destroyed ${enemy.name.split('·')[0].trim()} (Bow Railgun)`;
+          l2Res.event.slowMoTriggered = true;
+          state.level2.slowMoTimerSec = Math.max(state.level2.slowMoTimerSec, 0.45);
+          l2Res.event.pendingDebrisChunks.push(
+            ...createShipBreakupChunks(
+              enemy.damageZones,
+              enemy.worldPosition,
+              enemy.orientation,
+              enemy.velocityWorld,
+              state.level2.rngSeed++
+            )
+          );
+          state.level2.lastEventLabel = `Destroyed ${enemy.name.split('·')[0].trim()} (${railRes.replay.causeLabel})`;
         } else {
-          state.level2.lastEventLabel = `Rail Hit · ${enemy.name.split('·')[0].trim()} (${enemy.hp} HP)`;
+          state.level2.lastEventLabel = `Rail · ${railRes.replay.causeLabel} (${enemy.hp} HP)`;
         }
-        state.level2.lastEventTimerSec = 1.9;
+        state.level2.lastEventTimerSec = 2.0;
         break;
       }
     }
@@ -954,7 +1085,7 @@ export function stepFlightSimulation(
   }
 
   // 10. Hull Thermodynamics (Drive burn + Railgun/PDC discharge vs. Stern Thermal Louver cooling)
-  let heatDelta = -0.058 * dt;
+  let heatDelta = -0.058 * subsystems.coolingScale * dt;
   if (mainVisual > 1.05) heatDelta += 0.098 * dt;
   else if (mainVisual > 0.05) heatDelta += 0.032 * mainVisual * dt;
   if (railEvt.firedCannon) heatDelta += 0.065;

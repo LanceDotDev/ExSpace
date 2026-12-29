@@ -1,5 +1,13 @@
 import React from 'react';
-import type { AlertLevel, PdcHardpointId, PdcStatus } from '../sim/level2System';
+import {
+  WARHEAD_ORDER,
+  WARHEAD_SPECS,
+  type AlertLevel,
+  type PdcFireMode,
+  type PdcHardpointId,
+  type PdcStatus,
+  type WarheadType,
+} from '../sim/level2System';
 
 export interface PdcHudSnapshot {
   id: PdcHardpointId;
@@ -203,6 +211,8 @@ export const RedAlertOverlay: React.FC<RedAlertOverlayProps> = ({
 interface TacticalWeaponsDisplayProps {
   pdcs: PdcHudSnapshot[];
   pdcSystemActive: boolean;
+  pdcFireMode: PdcFireMode;
+  warheadType: WarheadType;
   torpedoMagRemaining: number;
   torpedoMaxMag: number;
   torpedoTubeReloadPct: number;
@@ -210,6 +220,8 @@ interface TacticalWeaponsDisplayProps {
   firingSolutionReady: boolean;
   unlinkedTorpedoes: number;
   onTogglePdc: () => void;
+  onTogglePdcMode: () => void;
+  onSelectWarhead: (w: WarheadType) => void;
   onReloadPdc: () => void;
   onLaunchTorpedo: () => void;
 }
@@ -233,6 +245,8 @@ const PDC_STATUS_META: Record<PdcStatus, { label: string; colorClass: string; st
 export const TacticalWeaponsDisplay: React.FC<TacticalWeaponsDisplayProps> = ({
   pdcs,
   pdcSystemActive,
+  pdcFireMode,
+  warheadType,
   torpedoMagRemaining,
   torpedoMaxMag,
   torpedoTubeReloadPct,
@@ -240,10 +254,13 @@ export const TacticalWeaponsDisplay: React.FC<TacticalWeaponsDisplayProps> = ({
   firingSolutionReady,
   unlinkedTorpedoes,
   onTogglePdc,
+  onTogglePdcMode,
+  onSelectWarhead,
   onReloadPdc,
   onLaunchTorpedo,
 }) => {
   const spentCount = torpedoMaxMag - torpedoMagRemaining;
+  const activeWarhead = WARHEAD_SPECS[warheadType];
 
   return (
     <div
@@ -252,25 +269,43 @@ export const TacticalWeaponsDisplay: React.FC<TacticalWeaponsDisplayProps> = ({
       style={{ backgroundColor: 'rgba(4, 11, 22, 0.86)' }}
     >
       {/* Header */}
-      <div className="flex items-center justify-between border-b border-sky-500/35 pb-1">
-        <span className="font-display text-[11px] font-semibold tracking-[0.2em] uppercase text-sky-300">
+      <div className="flex items-center justify-between gap-1.5 border-b border-sky-500/35 pb-1">
+        <span className="font-display text-[11px] font-semibold tracking-[0.18em] uppercase text-sky-300">
           Tactical Sys
         </span>
-        <button
-          type="button"
-          tabIndex={-1}
-          onClick={(e) => {
-            e.currentTarget.blur();
-            onTogglePdc();
-          }}
-          className={`rounded-sm border px-1.5 py-0.5 font-mono-tabular text-[9px] font-bold uppercase tracking-wider transition-colors cursor-pointer ${
-            pdcSystemActive
-              ? 'border-emerald-400 bg-emerald-500/25 text-emerald-200 hover:bg-emerald-500/40'
-              : 'border-amber-400/70 bg-amber-500/15 text-amber-200 hover:bg-amber-400 hover:text-slate-950'
-          }`}
-        >
-          PDC [1]: {pdcSystemActive ? 'ONLINE' : 'STOWED'}
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            tabIndex={-1}
+            data-testid="toggle-pdc-mode-btn"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onTogglePdcMode();
+            }}
+            className={`rounded-sm border px-1.5 py-0.5 font-mono-tabular text-[8.5px] font-bold uppercase tracking-wider transition-colors cursor-pointer ${
+              pdcFireMode === 'shotgun'
+                ? 'border-orange-400 bg-orange-500/25 text-orange-200 hover:bg-orange-500/40'
+                : 'border-sky-500/50 bg-sky-950/60 text-sky-200 hover:border-sky-300'
+            }`}
+          >
+            [3] {pdcFireMode === 'shotgun' ? 'SHOTGUN' : 'ROTARY'}
+          </button>
+          <button
+            type="button"
+            tabIndex={-1}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onTogglePdc();
+            }}
+            className={`rounded-sm border px-1.5 py-0.5 font-mono-tabular text-[8.5px] font-bold uppercase tracking-wider transition-colors cursor-pointer ${
+              pdcSystemActive
+                ? 'border-emerald-400 bg-emerald-500/25 text-emerald-200 hover:bg-emerald-500/40'
+                : 'border-amber-400/70 bg-amber-500/15 text-amber-200 hover:bg-amber-400 hover:text-slate-950'
+            }`}
+          >
+            [1] {pdcSystemActive ? 'ONLINE' : 'STOWED'}
+          </button>
+        </div>
       </div>
 
       {/* 4 Deployable Rotary PDC Mini-Cards */}
@@ -382,6 +417,46 @@ export const TacticalWeaponsDisplay: React.FC<TacticalWeaponsDisplayProps> = ({
               </div>
             );
           })}
+        </div>
+
+        {/* Warhead Selector [2] */}
+        <div className="mt-1.5" data-testid="warhead-selector">
+          <div className="flex items-center justify-between text-[8px] font-mono-tabular uppercase tracking-wider text-slate-400 mb-1">
+            <span>Warhead Load [2]</span>
+            <span className="text-slate-200 truncate max-w-[160px]">{activeWarhead.label}</span>
+          </div>
+          <div className="grid grid-cols-4 gap-1">
+            {WARHEAD_ORDER.map((wId) => {
+              const spec = WARHEAD_SPECS[wId];
+              const selected = wId === warheadType;
+              return (
+                <button
+                  key={wId}
+                  type="button"
+                  tabIndex={-1}
+                  data-testid={`warhead-btn-${wId}`}
+                  title={spec.description}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onSelectWarhead(wId);
+                  }}
+                  className={`rounded-[2px] border px-1 py-0.5 font-mono-tabular text-[8px] font-bold uppercase tracking-wide transition-colors cursor-pointer whitespace-nowrap ${
+                    selected
+                      ? wId === 'nuke_1mt'
+                        ? 'border-yellow-300 bg-yellow-400/25 text-yellow-200'
+                        : wId === 'tungsten_dart'
+                        ? 'border-cyan-300 bg-cyan-400/25 text-cyan-100'
+                        : wId === 'flak_prox'
+                        ? 'border-orange-300 bg-orange-400/25 text-orange-100'
+                        : 'border-sky-300 bg-sky-400/25 text-sky-100'
+                      : 'border-slate-700/80 bg-slate-900/75 text-slate-400 hover:border-slate-500 hover:text-slate-200'
+                  }`}
+                >
+                  {spec.shortLabel}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         <div className="mt-1.5 flex items-center justify-between text-[9px] font-mono-tabular">

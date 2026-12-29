@@ -2,6 +2,8 @@ import * as THREE from 'three';
 import {
   PDC_MAX_TORPEDO_POOL,
   PDC_TRACER_POOL_SIZE,
+  type DebrisChunkEvent,
+  type ExplosionKind,
   type Level2State,
 } from '../sim/level2System';
 import type { DoubleVector3 } from '../sim/mathTypes';
@@ -17,6 +19,8 @@ export interface Level2VisualsRig {
   group: THREE.Group;
   setVisible: (visible: boolean) => void;
   spawnExplosion: (worldPos: DoubleVector3, large: boolean) => void;
+  spawnTypedExplosion: (worldPos: DoubleVector3, kind: ExplosionKind, radiusM: number) => void;
+  spawnDebrisChunk: (chunk: DebrisChunkEvent) => void;
   update: (
     state: Level2State,
     originOffset: DoubleVector3,
@@ -36,7 +40,52 @@ interface ExplosionSpark {
   scale: number;
 }
 
-const SPARK_POOL = 128;
+interface VacuumFlash {
+  active: boolean;
+  worldPos: DoubleVector3;
+  age: number;
+  maxAge: number;
+  maxRadius: number;
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+}
+
+interface VacuumShockShell {
+  active: boolean;
+  worldPos: DoubleVector3;
+  age: number;
+  maxAge: number;
+  maxRadius: number;
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+}
+
+interface DebrisChunkState {
+  active: boolean;
+  worldPos: DoubleVector3;
+  vel: THREE.Vector3;
+  rot: THREE.Euler;
+  angVel: THREE.Vector3;
+  scale: THREE.Vector3;
+  age: number;
+  maxAge: number;
+  color: THREE.Color;
+}
+
+interface CryoVentPuff {
+  active: boolean;
+  worldPos: DoubleVector3;
+  vel: THREE.Vector3;
+  age: number;
+  maxAge: number;
+  scale: number;
+}
+
+const SPARK_POOL = 192;
+const FLASH_POOL = 14;
+const SHOCK_POOL = 12;
+const DEBRIS_POOL = 96;
+const VENT_POOL = 80;
 const _dummy = new THREE.Object3D();
 const _dir = new THREE.Vector3();
 const _fwdNegZ = new THREE.Vector3(0, 0, -1);
@@ -71,6 +120,7 @@ interface EnemyVisualEntry {
   rcsVentral: THREE.Mesh;
   prevVel: THREE.Vector3;
   hasPrevVel: boolean;
+  ventAccum: number;
 }
 
 const _enemyAccel = new THREE.Vector3();
@@ -152,6 +202,7 @@ function createEnemyCorvetteMesh(
     rcsVentral,
     prevVel: new THREE.Vector3(),
     hasPrevVel: false,
+    ventAccum: 0,
   };
 }
 
@@ -159,10 +210,11 @@ function createEnemyCorvetteMesh(
  * Renders the complete Level 2 Orbital Debris & Missile Ambush arena:
  *  - Static and moving asteroids / derelict bulkhead trusses
  *  - Small destructible proximity hazards (red-orange flashing beacons)
- *  - 15 hostile missile corvettes
- *  - Pooled blueprint-accurate Expanse smart torpedoes with live micro-RCS jets
- *  - Pooled glowing Expanse 40mm caseless AP tracer streaks
- *  - Pooled kinetic & torpedo explosion bursts
+ *  - 15 hostile missile corvettes with cryo venting jets when breached
+ *  - Pooled Expanse smart torpedoes (plus slim tungsten decoy darts)
+ *  - Pooled glowing Expanse 40mm caseless AP / shotgun pellet streaks
+ *  - Expanse vacuum explosions: blinding thermal flash spheres + thin expanding ionization shock shells
+ *  - Ballistic tumbling armor plate & split missile fragment debris chunk pool
  */
 export function createLevel2Visuals(scene: THREE.Scene): Level2VisualsRig {
   const group = new THREE.Group();
@@ -291,7 +343,7 @@ export function createLevel2Visuals(scene: THREE.Scene): Level2VisualsRig {
     rcsPodGeo: new THREE.BoxGeometry(0.32, 0.32, 0.72),
     finGeo: new THREE.BoxGeometry(0.28, 0.12, 1.15),
     bellGeo: new THREE.CylinderGeometry(0.36, 0.62, 1.45, 12).rotateX(Math.PI / 2),
-    plumeOuterGeo: createEpsteinPlumeGeometry(0.56, 0.10, 6.2, 12, 3),
+    plumeOuterGeo: createEpsteinPlumeGeometry(0.56, 0.1, 6.2, 12, 3),
     plumeCoreGeo: createEpsteinPlumeGeometry(0.28, 0.03, 3.8, 10, 2),
     rcsJetGeo: createExpandingRcsConeGeometry(0.08, 0.42, 2.35, 8),
     darkMat: new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.36, metalness: 0.78 }),
@@ -384,12 +436,12 @@ export function createLevel2Visuals(scene: THREE.Scene): Level2VisualsRig {
   tracerInstanced.count = 0;
   group.add(tracerInstanced);
 
-  // Explosion sparks pool
-  const sparkGeo = new THREE.OctahedronGeometry(1.1, 0);
+  // Ballistic molten shrapnel / spark pool (zero air drag in vacuum!)
+  const sparkGeo = new THREE.OctahedronGeometry(0.95, 0);
   const sparkMat = new THREE.MeshBasicMaterial({
-    color: 0xfb923c,
+    color: 0xfde68a,
     transparent: true,
-    opacity: 0.92,
+    opacity: 0.95,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
   });
@@ -412,8 +464,177 @@ export function createLevel2Visuals(scene: THREE.Scene): Level2VisualsRig {
   }
   let sparkCursor = 0;
 
-  const spawnExplosion = (worldPos: DoubleVector3, large: boolean) => {
-    const count = large ? 26 : 10;
+  // Vacuum thermal flash spheres (blinding instant white-blue/amber burst fading rapidly — no billowing smoke)
+  const flashSphereGeo = new THREE.SphereGeometry(1, 16, 12);
+  disposables.push(flashSphereGeo);
+  const flashes: VacuumFlash[] = [];
+  for (let i = 0; i < FLASH_POOL; i++) {
+    const mat = new THREE.MeshBasicMaterial({
+      color: 0xf0f9ff,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const mesh = new THREE.Mesh(flashSphereGeo, mat);
+    mesh.visible = false;
+    group.add(mesh);
+    disposables.push(mat);
+    flashes.push({
+      active: false,
+      worldPos: { x: 0, y: 0, z: 0 },
+      age: 0,
+      maxAge: 0.28,
+      maxRadius: 16,
+      mesh,
+      mat,
+    });
+  }
+  let flashCursor = 0;
+
+  // Thin expanding ionization/shock shells (authentic Expanse vacuum nuclear/intercept wave)
+  const shockShellGeo = new THREE.SphereGeometry(1, 20, 14);
+  disposables.push(shockShellGeo);
+  const shocks: VacuumShockShell[] = [];
+  for (let i = 0; i < SHOCK_POOL; i++) {
+    const mat = new THREE.MeshBasicMaterial({
+      color: 0x7dd3fc,
+      transparent: true,
+      opacity: 0,
+      wireframe: false,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const mesh = new THREE.Mesh(shockShellGeo, mat);
+    mesh.visible = false;
+    group.add(mesh);
+    disposables.push(mat);
+    shocks.push({
+      active: false,
+      worldPos: { x: 0, y: 0, z: 0 },
+      age: 0,
+      maxAge: 0.55,
+      maxRadius: 28,
+      mesh,
+      mat,
+    });
+  }
+  let shockCursor = 0;
+
+  // Tumbling physical debris chunks (peeled armor belts, severed hull modules, split missile nose/tank/bell)
+  const debrisBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+  const debrisChunkMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.55,
+    metalness: 0.72,
+  });
+  disposables.push(debrisBoxGeo, debrisChunkMat);
+  const debrisInstanced = new THREE.InstancedMesh(debrisBoxGeo, debrisChunkMat, DEBRIS_POOL);
+  debrisInstanced.frustumCulled = false;
+  debrisInstanced.count = 0;
+  group.add(debrisInstanced);
+
+  const debrisPool: DebrisChunkState[] = [];
+  for (let i = 0; i < DEBRIS_POOL; i++) {
+    debrisPool.push({
+      active: false,
+      worldPos: { x: 0, y: 0, z: 0 },
+      vel: new THREE.Vector3(),
+      rot: new THREE.Euler(),
+      angVel: new THREE.Vector3(),
+      scale: new THREE.Vector3(1, 1, 1),
+      age: 0,
+      maxAge: 7,
+      color: new THREE.Color(0x64748b),
+    });
+  }
+  let debrisCursor = 0;
+
+  // Cryo venting vapor puffs (pale blue gas jets streaming from ruptured fuel tanks)
+  const ventGeo = new THREE.OctahedronGeometry(0.65, 0);
+  const ventMat = new THREE.MeshBasicMaterial({
+    color: 0xbae6fd,
+    transparent: true,
+    opacity: 0.42,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  disposables.push(ventGeo, ventMat);
+  const ventInstanced = new THREE.InstancedMesh(ventGeo, ventMat, VENT_POOL);
+  ventInstanced.frustumCulled = false;
+  ventInstanced.count = 0;
+  group.add(ventInstanced);
+
+  const ventPool: CryoVentPuff[] = [];
+  for (let i = 0; i < VENT_POOL; i++) {
+    ventPool.push({
+      active: false,
+      worldPos: { x: 0, y: 0, z: 0 },
+      vel: new THREE.Vector3(),
+      age: 0,
+      maxAge: 1.0,
+      scale: 1,
+    });
+  }
+  let ventCursor = 0;
+
+  const spawnDebrisChunk = (chunk: DebrisChunkEvent) => {
+    const d = debrisPool[debrisCursor];
+    debrisCursor = (debrisCursor + 1) % DEBRIS_POOL;
+    d.active = true;
+    d.worldPos.x = chunk.worldPos.x;
+    d.worldPos.y = chunk.worldPos.y;
+    d.worldPos.z = chunk.worldPos.z;
+    d.vel.set(chunk.velWorld.x, chunk.velWorld.y, chunk.velWorld.z);
+    d.rot.set(Math.random() * 6, Math.random() * 6, Math.random() * 6);
+    d.angVel.set(chunk.angVel.x, chunk.angVel.y, chunk.angVel.z);
+    d.scale.set(chunk.scale.x, chunk.scale.y, chunk.scale.z);
+    d.age = 0;
+    d.maxAge = chunk.lifetimeSec;
+    d.color.setHex(chunk.colorHex);
+  };
+
+  const spawnTypedExplosion = (worldPos: DoubleVector3, kind: ExplosionKind, radiusM: number) => {
+    const isNuke = kind === 'nuke_1mt';
+    const isLarge = isNuke || kind === 'cookoff' || kind === 'hull_breach';
+
+    // 1. Instant blinding vacuum thermal flash core (NO billowing fireball)
+    const fl = flashes[flashCursor];
+    flashCursor = (flashCursor + 1) % FLASH_POOL;
+    fl.active = true;
+    fl.worldPos.x = worldPos.x;
+    fl.worldPos.y = worldPos.y;
+    fl.worldPos.z = worldPos.z;
+    fl.age = 0;
+    fl.maxAge = isNuke ? 0.58 : isLarge ? 0.28 : 0.16;
+    fl.maxRadius = isNuke
+      ? Math.max(48, radiusM * 0.42)
+      : kind === 'cookoff'
+      ? 22
+      : kind === 'flak_airburst'
+      ? 12
+      : 9;
+    fl.mat.color.setHex(
+      isNuke ? 0xffffff : kind === 'ap_penetration' ? 0xe0f2fe : kind === 'flak_airburst' ? 0xfef3c7 : 0xfed7aa
+    );
+    fl.mesh.visible = true;
+
+    // 2. Thin expanding ionization / shock shell in vacuum
+    const sh = shocks[shockCursor];
+    shockCursor = (shockCursor + 1) % SHOCK_POOL;
+    sh.active = true;
+    sh.worldPos.x = worldPos.x;
+    sh.worldPos.y = worldPos.y;
+    sh.worldPos.z = worldPos.z;
+    sh.age = 0;
+    sh.maxAge = isNuke ? 1.15 : isLarge ? 0.48 : 0.28;
+    sh.maxRadius = isNuke ? Math.max(95, radiusM) : Math.max(12, radiusM * 1.15);
+    sh.mat.color.setHex(isNuke ? 0x93c5fd : kind === 'cookoff' ? 0xfb923c : 0xbae6fd);
+    sh.mesh.visible = true;
+
+    // 3. Ballistic hypervelocity molten shrapnel sparks (straight vacuum trajectories, zero air drag!)
+    const count = isNuke ? 48 : isLarge ? 28 : 12;
     for (let i = 0; i < count; i++) {
       const s = sparks[sparkCursor];
       sparkCursor = (sparkCursor + 1) % SPARK_POOL;
@@ -423,16 +644,20 @@ export function createLevel2Visuals(scene: THREE.Scene): Level2VisualsRig {
       s.worldPos.z = worldPos.z;
       const theta = (i / count) * Math.PI * 2 + Math.random() * 0.5;
       const phi = Math.acos(2 * Math.random() - 1);
-      const speed = (large ? 58 : 28) * (0.4 + Math.random() * 0.9);
+      const speed = (isNuke ? 185 : isLarge ? 95 : 52) * (0.45 + Math.random() * 0.9);
       s.vel.set(
         Math.sin(phi) * Math.cos(theta) * speed,
         Math.sin(phi) * Math.sin(theta) * speed,
         Math.cos(phi) * speed
       );
       s.age = 0;
-      s.maxAge = large ? 0.72 + Math.random() * 0.45 : 0.34 + Math.random() * 0.2;
-      s.scale = large ? 2.4 + Math.random() * 1.8 : 0.95 + Math.random() * 0.7;
+      s.maxAge = isNuke ? 1.4 + Math.random() * 0.8 : isLarge ? 0.85 + Math.random() * 0.5 : 0.42 + Math.random() * 0.25;
+      s.scale = isNuke ? 2.6 + Math.random() * 2.2 : isLarge ? 1.6 + Math.random() * 1.2 : 0.85 + Math.random() * 0.6;
     }
+  };
+
+  const spawnExplosion = (worldPos: DoubleVector3, large: boolean) => {
+    spawnTypedExplosion(worldPos, large ? 'cookoff' : 'small_intercept', large ? 26 : 12);
   };
 
   const ensureObstaclesBuilt = (state: Level2State) => {
@@ -501,9 +726,22 @@ export function createLevel2Visuals(scene: THREE.Scene): Level2VisualsRig {
   ) => {
     ensureObstaclesBuilt(state);
 
-    // Trigger explosions from simulation events
-    for (const exp of state.lastEvent.explosionPositions) {
-      spawnExplosion(exp, state.lastEvent.enemyDestroyed || state.lastEvent.playerHitByMissile);
+    // Trigger typed Expanse vacuum explosions (dedupe if pendingExplosions supplied)
+    if (state.lastEvent.pendingExplosions && state.lastEvent.pendingExplosions.length > 0) {
+      for (const exp of state.lastEvent.pendingExplosions) {
+        spawnTypedExplosion(exp.worldPos, exp.kind, exp.radiusM);
+      }
+    } else {
+      for (const exp of state.lastEvent.explosionPositions) {
+        spawnExplosion(exp, state.lastEvent.enemyDestroyed || state.lastEvent.playerHitByMissile);
+      }
+    }
+
+    // Spawn ballistic armor/module/missile breakup debris chunks
+    if (state.lastEvent.pendingDebrisChunks && state.lastEvent.pendingDebrisChunks.length > 0) {
+      for (const ch of state.lastEvent.pendingDebrisChunks) {
+        spawnDebrisChunk(ch);
+      }
     }
 
     // Update obstacles & hazards
@@ -547,7 +785,7 @@ export function createLevel2Visuals(scene: THREE.Scene): Level2VisualsRig {
     torpShared.plumeEnemyOuterMat.uniforms.uTime.value = elapsedSec;
     torpShared.plumeEnemyCoreMat.uniforms.uTime.value = elapsedSec;
 
-    // Update hostile missile ships (with live 3-nozzle Epstein drives & acceleration-driven RCS jets)
+    // Update hostile missile ships (with live 3-nozzle Epstein drives, RCS jets, & venting plumes)
     for (let i = 0; i < enemyMeshes.length; i++) {
       const vis = enemyMeshes[i];
       if (!vis) continue;
@@ -564,7 +802,7 @@ export function createLevel2Visuals(scene: THREE.Scene): Level2VisualsRig {
         e.worldPosition.z - originOffset.z
       );
       if (e.destroyed) {
-        const f = Math.max(0.05, e.koTimerSec / 0.65);
+        const f = Math.max(0.05, e.koTimerSec / 0.85);
         vis.root.scale.setScalar(f);
         vis.root.rotation.x += dt * 4.2;
         vis.root.rotation.z += dt * 5.0;
@@ -584,7 +822,34 @@ export function createLevel2Visuals(scene: THREE.Scene): Level2VisualsRig {
           p.visible = true;
           const baseS = pIdx === 2 ? 1.15 : 0.88;
           const flick = 0.92 + 0.16 * Math.sin(elapsedSec * 46 + i * 1.3 + pIdx * 1.9);
-          p.scale.set(baseS * (0.9 + burnScale * 0.12), baseS * (0.9 + burnScale * 0.12), baseS * burnScale * flick);
+          p.scale.set(
+            baseS * (0.9 + burnScale * 0.12),
+            baseS * (0.9 + burnScale * 0.12),
+            baseS * burnScale * flick
+          );
+        }
+
+        // Emit pale-blue cryo venting plumes if enemy fuel/reactor zones are leaking or burning
+        const leaking = e.damageZones?.some((z) => z.onFire || (z.kind === 'fuel' && z.hp < z.maxHp * 0.6));
+        if (leaking) {
+          vis.ventAccum += dt;
+          if (vis.ventAccum >= 0.08) {
+            vis.ventAccum = 0;
+            const vp = ventPool[ventCursor];
+            ventCursor = (ventCursor + 1) % VENT_POOL;
+            vp.active = true;
+            vp.worldPos.x = e.worldPosition.x + (Math.random() - 0.5) * 4;
+            vp.worldPos.y = e.worldPosition.y + (Math.random() - 0.5) * 3;
+            vp.worldPos.z = e.worldPosition.z + (Math.random() - 0.5) * 4;
+            vp.vel.set(
+              e.velocityWorld.x + (Math.random() - 0.5) * 18,
+              e.velocityWorld.y + (Math.random() - 0.5) * 18,
+              e.velocityWorld.z + (Math.random() - 0.5) * 18
+            );
+            vp.age = 0;
+            vp.maxAge = 0.9 + Math.random() * 0.4;
+            vp.scale = 1.4 + Math.random() * 1.1;
+          }
         }
 
         // Compute ship-local orbital acceleration to fire realistic RCS attitude puffs
@@ -618,7 +883,7 @@ export function createLevel2Visuals(scene: THREE.Scene): Level2VisualsRig {
       vis.body.material = e.hitFlashTimerSec > 0 ? flashMat : vis.hullMat;
     }
 
-    // Update Expanse smart torpedoes (with 2-layer torch plumes & directional micro-RCS vapor jets)
+    // Update Expanse smart torpedoes (slim scale for decoy tungsten darts!)
     for (let i = 0; i < state.torpedoes.length; i++) {
       const t = state.torpedoes[i];
       const vis = torpedoVisuals[i];
@@ -633,6 +898,13 @@ export function createLevel2Visuals(scene: THREE.Scene): Level2VisualsRig {
         t.worldPosition.y - originOffset.y,
         t.worldPosition.z - originOffset.z
       );
+      if (t.isDecoy) {
+        vis.root.scale.set(0.42, 0.42, 1.15);
+      } else if (t.warheadType === 'nuke_1mt') {
+        vis.root.scale.set(1.28, 1.28, 1.2);
+      } else {
+        vis.root.scale.set(1, 1, 1);
+      }
       _dir.set(t.forwardWorld.x, t.forwardWorld.y, t.forwardWorld.z);
       if (_dir.lengthSq() > 1e-4) {
         _dir.normalize();
@@ -650,7 +922,7 @@ export function createLevel2Visuals(scene: THREE.Scene): Level2VisualsRig {
       );
     }
 
-    // Update pooled 40mm AP caseless tracer streaks
+    // Update pooled 40mm AP caseless tracer streaks & compact shotgun pellets
     let tCount = 0;
     for (let i = 0; i < state.tracers.length; i++) {
       const r = state.tracers[i];
@@ -665,14 +937,61 @@ export function createLevel2Visuals(scene: THREE.Scene): Level2VisualsRig {
         _dir.normalize();
         _dummy.quaternion.setFromUnitVectors(_fwdPosZ, _dir);
       }
-      _dummy.scale.set(1, 1, 1);
+      if (r.isPellet) {
+        _dummy.scale.set(0.75, 0.75, 0.24);
+      } else if (r.isFlak) {
+        _dummy.scale.set(1.5, 1.5, 0.65);
+      } else {
+        _dummy.scale.set(1, 1, 1);
+      }
       _dummy.updateMatrix();
       tracerInstanced.setMatrixAt(tCount++, _dummy.matrix);
     }
     tracerInstanced.count = tCount;
     if (tCount > 0) tracerInstanced.instanceMatrix.needsUpdate = true;
 
-    // Update explosion sparks
+    // Update blinding thermal flash spheres
+    for (let i = 0; i < FLASH_POOL; i++) {
+      const fl = flashes[i];
+      if (!fl.active) continue;
+      fl.age += dt;
+      if (fl.age >= fl.maxAge) {
+        fl.active = false;
+        fl.mesh.visible = false;
+        continue;
+      }
+      const p = fl.age / fl.maxAge;
+      fl.mesh.position.set(
+        fl.worldPos.x - originOffset.x,
+        fl.worldPos.y - originOffset.y,
+        fl.worldPos.z - originOffset.z
+      );
+      const r = Math.max(0.2, fl.maxRadius * (0.25 + 0.75 * Math.pow(p, 0.35)));
+      fl.mesh.scale.setScalar(r);
+      fl.mat.opacity = Math.max(0, (1 - p) * (1 - p) * 0.96);
+    }
+
+    // Update thin expanding ionization shock shells
+    for (let i = 0; i < SHOCK_POOL; i++) {
+      const sh = shocks[i];
+      if (!sh.active) continue;
+      sh.age += dt;
+      if (sh.age >= sh.maxAge) {
+        sh.active = false;
+        sh.mesh.visible = false;
+        continue;
+      }
+      const p = sh.age / sh.maxAge;
+      sh.mesh.position.set(
+        sh.worldPos.x - originOffset.x,
+        sh.worldPos.y - originOffset.y,
+        sh.worldPos.z - originOffset.z
+      );
+      sh.mesh.scale.setScalar(Math.max(0.5, sh.maxRadius * Math.pow(p, 0.62)));
+      sh.mat.opacity = Math.max(0, (1 - p) * 0.28);
+    }
+
+    // Update ballistic shrapnel sparks (zero air drag!)
     let sCount = 0;
     for (let i = 0; i < SPARK_POOL; i++) {
       const s = sparks[i];
@@ -698,6 +1017,68 @@ export function createLevel2Visuals(scene: THREE.Scene): Level2VisualsRig {
     }
     sparkInstanced.count = sCount;
     if (sCount > 0) sparkInstanced.instanceMatrix.needsUpdate = true;
+
+    // Update tumbling armor/module/missile debris chunk pool
+    let dCount = 0;
+    for (let i = 0; i < DEBRIS_POOL; i++) {
+      const d = debrisPool[i];
+      if (!d.active) continue;
+      d.age += dt;
+      if (d.age >= d.maxAge) {
+        d.active = false;
+        continue;
+      }
+      d.worldPos.x += d.vel.x * dt;
+      d.worldPos.y += d.vel.y * dt;
+      d.worldPos.z += d.vel.z * dt;
+      d.rot.x += d.angVel.x * dt;
+      d.rot.y += d.angVel.y * dt;
+      d.rot.z += d.angVel.z * dt;
+      const fade = d.age > d.maxAge * 0.72 ? 1 - (d.age - d.maxAge * 0.72) / (d.maxAge * 0.28) : 1;
+      _dummy.position.set(
+        d.worldPos.x - originOffset.x,
+        d.worldPos.y - originOffset.y,
+        d.worldPos.z - originOffset.z
+      );
+      _dummy.rotation.copy(d.rot);
+      _dummy.scale.set(d.scale.x * fade, d.scale.y * fade, d.scale.z * fade);
+      _dummy.updateMatrix();
+      debrisInstanced.setMatrixAt(dCount, _dummy.matrix);
+      debrisInstanced.setColorAt(dCount, d.color);
+      dCount += 1;
+    }
+    debrisInstanced.count = dCount;
+    if (dCount > 0) {
+      debrisInstanced.instanceMatrix.needsUpdate = true;
+      if (debrisInstanced.instanceColor) debrisInstanced.instanceColor.needsUpdate = true;
+    }
+
+    // Update cold-gas cryo venting plumes
+    let vCount = 0;
+    for (let i = 0; i < VENT_POOL; i++) {
+      const vp = ventPool[i];
+      if (!vp.active) continue;
+      vp.age += dt;
+      if (vp.age >= vp.maxAge) {
+        vp.active = false;
+        continue;
+      }
+      vp.worldPos.x += vp.vel.x * dt;
+      vp.worldPos.y += vp.vel.y * dt;
+      vp.worldPos.z += vp.vel.z * dt;
+      const p = vp.age / vp.maxAge;
+      _dummy.position.set(
+        vp.worldPos.x - originOffset.x,
+        vp.worldPos.y - originOffset.y,
+        vp.worldPos.z - originOffset.z
+      );
+      _dummy.rotation.set(vp.age, vp.age * 1.4, 0);
+      _dummy.scale.setScalar(vp.scale * (0.6 + p * 2.2) * (1 - p * 0.45));
+      _dummy.updateMatrix();
+      ventInstanced.setMatrixAt(vCount++, _dummy.matrix);
+    }
+    ventInstanced.count = vCount;
+    if (vCount > 0) ventInstanced.instanceMatrix.needsUpdate = true;
   };
 
   return {
@@ -706,6 +1087,8 @@ export function createLevel2Visuals(scene: THREE.Scene): Level2VisualsRig {
       group.visible = visible;
     },
     spawnExplosion,
+    spawnTypedExplosion,
+    spawnDebrisChunk,
     update,
     dispose: () => {
       scene.remove(group);

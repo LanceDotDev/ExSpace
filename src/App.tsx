@@ -14,6 +14,7 @@ import {
 } from './components/GameModals';
 import { BlueprintModal } from './components/BlueprintModal';
 import { ShipBuilderView } from './components/ShipBuilderView';
+import { PlayerDeathReplayOverlay } from './components/PlayerDeathReplayOverlay';
 import { STARTER_SHIP_PRESETS, type ShipBlueprint } from './sim/shipBuilder';
 import {
   DEFAULT_CORVETTE_CONFIG,
@@ -233,12 +234,10 @@ export default function App() {
           onSelectLevel={handleSelectLevel}
           onStart={startPlaying}
           onOpenShipyard={() => setShowShipyard(true)}
-          onOpenSpec={() => setShowUnitySpec(true)}
-          onOpenBlueprint={() => setShowBlueprint(true)}
         />
       )}
 
-      {gameState === 'playing' && !showShipyard && (
+      {gameState === 'playing' && !showShipyard && !telemetry.level2?.playerDestroyed && (
         <FlightHUD
           telemetry={telemetry}
           actionsRef={actionsRef}
@@ -250,6 +249,24 @@ export default function App() {
           onOpenBlueprint={() => {
             setGameState('paused');
             setShowBlueprint(true);
+          }}
+        />
+      )}
+
+      {gameState === 'playing' && !showShipyard && telemetry.level2?.playerDestroyed && (
+        <PlayerDeathReplayOverlay
+          replay={telemetry.level2.playerDeathReplay}
+          deathCause={telemetry.level2.playerDeathCause}
+          elapsedSeconds={telemetry.elapsedSeconds}
+          enemiesDestroyed={telemetry.level2.enemiesDestroyed}
+          missilesIntercepted={telemetry.level2.missilesIntercepted}
+          onRespawn={handleRestart}
+          onOpenShipyard={() => {
+            setShowShipyard(true);
+          }}
+          onReturnTitle={() => {
+            actionsRef.current?.resetFlight(selectedLevel, activeShipBlueprint);
+            setGameState('title');
           }}
         />
       )}

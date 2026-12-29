@@ -635,6 +635,88 @@ export class FlightAudioEngine {
     this.playFilteredNoiseBurst('lowpass', 480, 65, 0.85, gain * 0.85, 0.008, 0.32);
   }
 
+  /**
+   * Expanse-accurate vacuum explosion telemetry & structure-borne acoustics.
+   * No billowing atmospheric fireball air-boom — modeled instead as crisp EM/radiation crackle,
+   * high-frequency metallic shear/spall pings, and hull-conducted sub-bass concussion thumps.
+   */
+  public playSpaceExplosion(
+    kind: 'small_intercept' | 'flak_airburst' | 'ap_penetration' | 'cookoff' | 'nuke_1mt' | 'hull_breach'
+  ): void {
+    if (this.muted || !this.ctx) return;
+    if (kind === 'small_intercept') {
+      // Crisp vacuum intercept snap: metallic shear + tight high-freq fragment fizz + subtle ping
+      this.playFilteredNoiseBurst('highpass', 3200, 1400, 1.4, 0.075, 0.003, 0.085);
+      this.playToneSweep('triangle', 680, 210, 0.065, 0.055, 0.08, 0.09);
+      this.playToneSweep('sine', 125, 58, 0.09, 0.06, 0.11, 0.12);
+    } else if (kind === 'flak_airburst') {
+      // Tight shrapnel burst crack + muted vacuum sub-pulse
+      this.playFilteredNoiseBurst('bandpass', 2600, 650, 1.2, 0.095, 0.003, 0.13);
+      this.playToneSweep('sawtooth', 165, 48, 0.12, 0.075, 0.14, 0.15);
+    } else if (kind === 'ap_penetration') {
+      // Hypervelocity tungsten armor shear + bulkhead ring + structure-borne punch
+      this.playToneSweep('square', 920, 180, 0.085, 0.08, 0.11, 0.12);
+      this.playToneSweep('sine', 110, 32, 0.22, 0.125, 0.26, 0.28);
+      this.playFilteredNoiseBurst('bandpass', 3400, 880, 2.2, 0.07, 0.002, 0.14);
+    } else if (kind === 'cookoff') {
+      // Secondary internal cryo/magazine detonation: metallic rip + staggered pressure pops
+      this.playToneSweep('sawtooth', 148, 28, 0.34, 0.145, 0.38, 0.4);
+      this.playFilteredNoiseBurst('bandpass', 2200, 360, 1.1, 0.11, 0.004, 0.26);
+      const id = window.setTimeout(() => {
+        if (this.muted || !this.ctx) return;
+        this.playFilteredNoiseBurst('highpass', 2800, 900, 1.6, 0.08, 0.003, 0.14);
+        this.playToneSweep('triangle', 220, 64, 0.18, 0.08, 0.22, 0.24);
+      }, 95);
+      this.pendingTimers.push(id);
+    } else if (kind === 'nuke_1mt') {
+      // 1 Mt standoff vacuum nuclear detonation:
+      // 1. Instant bright EM/radiation static snap across sensor bus
+      this.playFilteredNoiseBurst('highpass', 4200, 950, 0.9, 0.13, 0.002, 0.24);
+      this.playCrispTelemetryBeep('sine', 2680, 0, 0.09, 0.06);
+      // 2. Massive delayed structure-borne sub-bass magnetic concussion pulse
+      const id = window.setTimeout(() => {
+        if (this.muted || !this.ctx) return;
+        this.playToneSweep('sine', 88, 24, 0.95, 0.22, 1.05, 1.12);
+        this.playToneSweep('triangle', 142, 34, 0.65, 0.12, 0.78, 0.84);
+        // Eerie radiation/Geiger-like crackling ringdown
+        this.playFilteredNoiseBurst('bandpass', 1800, 420, 2.4, 0.065, 0.02, 0.75);
+      }, 110);
+      this.pendingTimers.push(id);
+    } else {
+      // Hull breach decompression hiss + structural frame groan
+      this.playToneSweep('sawtooth', 135, 30, 0.36, 0.16, 0.42, 0.44);
+      this.playFilteredNoiseBurst('bandpass', 3800, 1200, 1.4, 0.1, 0.008, 0.46);
+    }
+  }
+
+  /** Punchy multi-pellet close-in tungsten shotgun/flak PDC volley. */
+  public playShotgunPdcBlast(): void {
+    if (this.muted || !this.ctx) return;
+    const j = 0.94 + Math.random() * 0.12;
+    this.playToneSweep('sawtooth', 195 * j, 42, 0.12, 0.145, 0.16, 0.18);
+    this.playFilteredNoiseBurst('bandpass', 2800 * j, 540 * j, 0.9, 0.135, 0.003, 0.14);
+    this.playFilteredNoiseBurst('highpass', 4200 * j, 1900 * j, 1.4, 0.075, 0.002, 0.08);
+  }
+
+  /** Rapid metallic pneumatic pops as a tungsten_dart torpedo ejects decoy darts. */
+  public playDecoyRelease(): void {
+    if (this.muted || !this.ctx) return;
+    for (let i = 0; i < 4; i++) {
+      this.playCrispTelemetryBeep('triangle', 1240 + i * 190, i * 0.038, 0.032, 0.038);
+    }
+    this.playFilteredNoiseBurst('bandpass', 2400, 1100, 1.8, 0.055, 0.005, 0.14);
+  }
+
+  /** Subtle pitch-down sub-drop when slow-motion kill-cam or standoff blast dilation engages. */
+  public playTimeDilationCue(entering: boolean): void {
+    if (this.muted || !this.ctx) return;
+    if (entering) {
+      this.playToneSweep('sine', 160, 38, 0.42, 0.11, 0.48, 0.52);
+    } else {
+      this.playToneSweep('sine', 42, 128, 0.25, 0.06, 0.28, 0.3);
+    }
+  }
+
   public dispose(): void {
     for (const id of this.pendingTimers) {
       window.clearTimeout(id);

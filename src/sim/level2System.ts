@@ -11,6 +11,29 @@ import {
   segmentToPointDistSq,
 } from './mathTypes';
 import { solveBallisticLeadPoint } from './combatSystem';
+import {
+  DamageModuleState,
+  DebrisChunkEvent,
+  ExplosionKind,
+  ImpactReplayRecord,
+  PdcFireMode,
+  PendingExplosionEvent,
+  WARHEAD_ORDER,
+  WARHEAD_SPECS,
+  WarheadType,
+  buildDefaultCorvetteDamageZones,
+  buildEnemyCorvetteDamageZones,
+  computeSubsystemMultipliers,
+  createMissileFragmentChunks,
+  createShipBreakupChunks,
+  resolveKineticImpact,
+  resolveStandoffBlast,
+  tickDamageZones,
+  worldRayToLocal,
+} from './damageSystem';
+
+export type { PdcFireMode, WarheadType, ExplosionKind, DebrisChunkEvent, PendingExplosionEvent, ImpactReplayRecord };
+export { WARHEAD_ORDER, WARHEAD_SPECS };
 
 export type LevelId = 1 | 2;
 
@@ -76,6 +99,8 @@ export interface EnemyMissileShip {
   maxMissiles: number;
   /** Optional obstacle ID that this enemy initially uses as cover */
   coverObstacleId: number | null;
+  /** Modular internal/armor OBB zones for dynamic penetration & replay */
+  damageZones: DamageModuleState[];
 }
 
 export type TorpedoOwner = 'player' | 'enemy';
@@ -119,6 +144,12 @@ export interface TorpedoMissile {
   maxHp: number;
   radiusMeters: number;
   rcs: TorpedoRcsFlags;
+  /** Payload type ('ap_penetrator' | 'nuke_1mt' | 'tungsten_dart' | 'flak_prox') */
+  warheadType: WarheadType;
+  /** True for slim unguided tungsten decoy darts released to saturate PDCs */
+  isDecoy?: boolean;
+  /** True once a tungsten_dart torpedo has deployed its decoy dart cluster */
+  decoyDeployed?: boolean;
 }
 
 export type PdcHardpointId = 'top' | 'bot' | 'port' | 'stbd';
@@ -183,6 +214,7 @@ export interface PdcTracerRound {
   damage: number;
   turretId: PdcHardpointId;
   isFlak?: boolean;
+  isPellet?: boolean;
 }
 
 export type AlertLevel = 'clear' | 'lock' | 'missile' | 'critical';
@@ -216,10 +248,19 @@ export interface Level2StepEvent {
   playerHitByMissile: boolean;
   alertEscalatedTo: AlertLevel | null;
   explosionPositions: DoubleVector3[];
+  pendingExplosions: PendingExplosionEvent[];
+  pendingDebrisChunks: DebrisChunkEvent[];
   hitLabel: string | null;
   gatlingFiredCount?: number;
   flakFiredCount?: number;
   flakAirburstCount?: number;
+  shotgunFiredCount?: number;
+  decoyReleasedCount?: number;
+  cookOffCount?: number;
+  nukeDetonated?: boolean;
+  slowMoTriggered?: boolean;
+  newEnemyReplay: ImpactReplayRecord | null;
+  newPlayerHitReplay: ImpactReplayRecord | null;
 }
 
 export interface Level2State {
@@ -228,6 +269,7 @@ export interface Level2State {
   hullHp: number;
   maxHullHp: number;
   playerDestroyed: boolean;
+  playerDeathCause: string;
   arenaComplete: boolean;
   arenaClearTimeSec: number | null;
   obstacles: SpaceObstacle[];
@@ -235,6 +277,23 @@ export interface Level2State {
   torpedoes: TorpedoMissile[];
   pdcs: PdcTurretUnit[];
   tracers: PdcTracerRound[];
+  /** Player modular damage zones (derived from ShipBlueprint or default corvette) */
+  playerDamageZones: DamageModuleState[];
+  /** Player selected torpedo warhead payload */
+  warheadType: WarheadType;
+  /** Player selected PDC fire mode (40mm rotary stream vs close-in flak shotgun burst) */
+  pdcFireMode: PdcFireMode;
+  /** Latest enemy hit replay for War Thunder-style corner Damage Replay box */
+  lastEnemyReplay: ImpactReplayRecord | null;
+  /** Lethal player hit replay shown in Death Instant Replay Kill-Cam */
+  playerDeathReplay: ImpactReplayRecord | null;
+  /** Recent player hit replay history */
+  playerHitHistory: ImpactReplayRecord[];
+  /** Brief bullet-time / slow-motion state on huge hits & critical kills */
+  slowMoTimerSec: number;
+  timeScale01: number;
+  nextReplayId: number;
+  rngSeed: number;
   /** Player single forward bow submarine torpedo tube */
   torpedoMagRemaining: number;
   torpedoMaxMag: number;
@@ -362,10 +421,19 @@ function createEmptyEvent(): Level2StepEvent {
     playerHitByMissile: false,
     alertEscalatedTo: null,
     explosionPositions: [],
+    pendingExplosions: [],
+    pendingDebrisChunks: [],
     hitLabel: null,
     gatlingFiredCount: 0,
     flakFiredCount: 0,
     flakAirburstCount: 0,
+    shotgunFiredCount: 0,
+    decoyReleasedCount: 0,
+    cookOffCount: 0,
+    nukeDetonated: false,
+    slowMoTriggered: false,
+    newEnemyReplay: null,
+    newPlayerHitReplay: null,
   };
 }
 
@@ -943,6 +1011,7 @@ function createInitialEnemies(): EnemyMissileShip[] {
     missilesRemaining: 6,
     maxMissiles: 6,
     coverObstacleId: s.coverObstacleId,
+    damageZones: buildEnemyCorvetteDamageZones(s.hp / 160),
   }));
 }
 
@@ -1024,6 +1093,9 @@ function createInitialTorpedoPool(): TorpedoMissile[] {
       maxHp: 30,
       radiusMeters: 3.8,
       rcs: { pitch: 0, yaw: 0, roll: 0, intensity: 0 },
+      warheadType: 'ap_penetrator',
+      isDecoy: false,
+      decoyDeployed: false,
     });
   }
   return pool;
@@ -1049,6 +1121,7 @@ export interface UnifiedWeaponsInitOptions {
   isCombatArena?: boolean;
   obstacles?: SpaceObstacle[];
   enemies?: EnemyMissileShip[];
+  playerDamageZones?: DamageModuleState[];
 }
 
 export function createInitialLevel2State(
@@ -1057,11 +1130,13 @@ export function createInitialLevel2State(
   const isCombatArena = options.isCombatArena ?? true;
   const enemies = options.enemies ?? createInitialEnemies();
   const obstacles = options.obstacles ?? createInitialObstacles();
+  const playerDamageZones = options.playerDamageZones ?? buildDefaultCorvetteDamageZones();
   return {
     isCombatArena,
     hullHp: LEVEL2_PLAYER_MAX_HULL_HP,
     maxHullHp: LEVEL2_PLAYER_MAX_HULL_HP,
     playerDestroyed: false,
+    playerDeathCause: '',
     arenaComplete: false,
     arenaClearTimeSec: null,
     obstacles,
@@ -1069,6 +1144,16 @@ export function createInitialLevel2State(
     torpedoes: createInitialTorpedoPool(),
     pdcs: createInitialPdcs(),
     tracers: createInitialTracerPool(),
+    playerDamageZones,
+    warheadType: 'ap_penetrator',
+    pdcFireMode: 'rotary',
+    lastEnemyReplay: null,
+    playerDeathReplay: null,
+    playerHitHistory: [],
+    slowMoTimerSec: 0,
+    timeScale01: 1,
+    nextReplayId: 1,
+    rngSeed: 133742,
     torpedoMagRemaining: LEVEL2_TORPEDO_MAG_SIZE,
     torpedoMaxMag: LEVEL2_TORPEDO_MAG_SIZE,
     torpedoTubeReloadSec: 0,
@@ -1362,13 +1447,17 @@ export function launchPlayerTorpedo(
   slot.maxHp = 35;
   slot.radiusMeters = 3.8;
   slot.rcs = { pitch: 0, yaw: 0, roll: 0, intensity: 0.4 };
+  slot.warheadType = state.warheadType;
+  slot.isDecoy = false;
+  slot.decoyDeployed = false;
 
+  const warheadLabel = WARHEAD_SPECS[state.warheadType].shortLabel;
   state.torpedoMagRemaining -= 1;
   state.torpedoTubeReloadSec = state.torpedoTubeReloadDurationSec;
   state.totalTorpedoesFired += 1;
   state.lastEventLabel = hasSolution
-    ? `Torpedo Away · Solution Locked (${state.torpedoMagRemaining}/${state.torpedoMaxMag})`
-    : `Torpedo Cold-Launch · Awaiting Lock (${state.torpedoMagRemaining}/${state.torpedoMaxMag})`;
+    ? `${warheadLabel} Torpedo Away · Locked (${state.torpedoMagRemaining}/${state.torpedoMaxMag})`
+    : `${warheadLabel} Cold-Launch · Awaiting Lock (${state.torpedoMagRemaining}/${state.torpedoMaxMag})`;
   state.lastEventTimerSec = 1.9;
   return true;
 }
@@ -1422,6 +1511,9 @@ function launchEnemyTorpedo(
   slot.maxHp = 26;
   slot.radiusMeters = 3.8;
   slot.rcs = { pitch: 0, yaw: 0, roll: 0, intensity: 0.4 };
+  slot.warheadType = 'ap_penetrator';
+  slot.isDecoy = false;
+  slot.decoyDeployed = false;
 
   enemy.missilesRemaining -= 1;
   return true;
@@ -1461,6 +1553,100 @@ export function togglePdcSystem(state: Level2State): boolean {
   return state.pdcSystemActive;
 }
 
+export function cycleWarheadType(state: Level2State): WarheadType {
+  const idx = WARHEAD_ORDER.indexOf(state.warheadType);
+  const next = WARHEAD_ORDER[(idx + 1) % WARHEAD_ORDER.length];
+  state.warheadType = next;
+  state.lastEventLabel = `Warhead Loaded · ${WARHEAD_SPECS[next].label}`;
+  state.lastEventTimerSec = 1.9;
+  return next;
+}
+
+export function setWarheadType(state: Level2State, next: WarheadType): void {
+  state.warheadType = next;
+  state.lastEventLabel = `Warhead Loaded · ${WARHEAD_SPECS[next].label}`;
+  state.lastEventTimerSec = 1.9;
+}
+
+export function togglePdcFireMode(state: Level2State): PdcFireMode {
+  state.pdcFireMode = state.pdcFireMode === 'rotary' ? 'shotgun' : 'rotary';
+  state.lastEventLabel =
+    state.pdcFireMode === 'shotgun'
+      ? 'PDC Ammo · Close-In Tungsten Shotgun Burst'
+      : 'PDC Ammo · 40mm Caseless AP Rotary Stream';
+  state.lastEventTimerSec = 1.9;
+  return state.pdcFireMode;
+}
+
+export function setPdcFireMode(state: Level2State, mode: PdcFireMode): void {
+  state.pdcFireMode = mode;
+  state.lastEventLabel =
+    mode === 'shotgun'
+      ? 'PDC Ammo · Close-In Tungsten Shotgun Burst'
+      : 'PDC Ammo · 40mm Caseless AP Rotary Stream';
+  state.lastEventTimerSec = 1.9;
+}
+
+function spawnDecoyDartsForTorpedo(state: Level2State, parent: TorpedoMissile, count: number): number {
+  const fwd = normalizeVec3(parent.forwardWorld);
+  const ref = Math.abs(fwd.y) < 0.8 ? { x: 0, y: 1, z: 0 } : { x: 1, y: 0, z: 0 };
+  const side = normalizeVec3({
+    x: fwd.y * ref.z - fwd.z * ref.y,
+    y: fwd.z * ref.x - fwd.x * ref.z,
+    z: fwd.x * ref.y - fwd.y * ref.x,
+  });
+  const up = normalizeVec3({
+    x: side.y * fwd.z - side.z * fwd.y,
+    y: side.z * fwd.x - side.x * fwd.z,
+    z: side.x * fwd.y - side.y * fwd.x,
+  });
+  let spawned = 0;
+  for (let i = 0; i < count; i++) {
+    const slot = findInactiveTorpedoSlot(state.torpedoes);
+    if (!slot) break;
+    const ang = (i / Math.max(1, count)) * Math.PI * 2 + 0.4;
+    const spreadX = side.x * Math.cos(ang) + up.x * Math.sin(ang);
+    const spreadY = side.y * Math.cos(ang) + up.y * Math.sin(ang);
+    const spreadZ = side.z * Math.cos(ang) + up.z * Math.sin(ang);
+    slot.id = state.nextTorpedoId++;
+    slot.active = true;
+    slot.owner = parent.owner;
+    slot.isDecoy = true;
+    slot.decoyDeployed = true;
+    slot.warheadType = 'tungsten_dart';
+    slot.worldPosition.x = parent.worldPosition.x + spreadX * 3.5;
+    slot.worldPosition.y = parent.worldPosition.y + spreadY * 3.5;
+    slot.worldPosition.z = parent.worldPosition.z + spreadZ * 3.5;
+    slot.prevWorldPosition.x = slot.worldPosition.x;
+    slot.prevWorldPosition.y = slot.worldPosition.y;
+    slot.prevWorldPosition.z = slot.worldPosition.z;
+    slot.forwardWorld.x = fwd.x;
+    slot.forwardWorld.y = fwd.y;
+    slot.forwardWorld.z = fwd.z;
+    slot.velocityWorld.x = parent.velocityWorld.x + spreadX * 38 + fwd.x * 26;
+    slot.velocityWorld.y = parent.velocityWorld.y + spreadY * 38 + fwd.y * 26;
+    slot.velocityWorld.z = parent.velocityWorld.z + spreadZ * 38 + fwd.z * 26;
+    slot.lifeRemainingSec = 7.5;
+    slot.ageSec = 0;
+    slot.deltaVRemainingMps = 400;
+    slot.maxDeltaVMps = 400;
+    slot.driveBurn01 = 0.25;
+    slot.targetId = parent.targetId;
+    slot.hasSolution = parent.hasSolution;
+    slot.solutionAssignedPostLaunch = false;
+    slot.flightMode = 'dumb';
+    slot.avoidingObstacle = false;
+    slot.closestDistToTargetM = Infinity;
+    slot.retargetCount = 0;
+    slot.hp = 12;
+    slot.maxHp = 12;
+    slot.radiusMeters = 1.6;
+    slot.rcs = { pitch: 0, yaw: 0, roll: 0, intensity: 0.2 };
+    spawned += 1;
+  }
+  return spawned;
+}
+
 export interface PdcHardpointOverride {
   id: PdcHardpointId;
   localOffset: Vec3;
@@ -1482,6 +1668,8 @@ export interface Level2StepParams {
   cycleTarget: boolean;
   reloadPdc: boolean;
   togglePdc?: boolean;
+  cycleWarhead?: boolean;
+  togglePdcMode?: boolean;
   elapsedSec: number;
   dt: number;
   torpedoMuzzleOffsetsLocal?: Vec3[];
@@ -1536,6 +1724,20 @@ export function stepLevel2Simulation(
   }
   if (params.togglePdc) {
     togglePdcSystem(state);
+  }
+  if (params.cycleWarhead) {
+    cycleWarheadType(state);
+  }
+  if (params.togglePdcMode) {
+    togglePdcFireMode(state);
+  }
+
+  // Smooth slow-mo recovery (brief bullet-time on huge standoff nuclear blasts / critical kills)
+  if (state.slowMoTimerSec > 0) {
+    state.slowMoTimerSec = Math.max(0, state.slowMoTimerSec - dt);
+    state.timeScale01 = Math.max(0.22, state.timeScale01 + (0.24 - state.timeScale01) * Math.min(1, dt * 10));
+  } else {
+    state.timeScale01 = Math.min(1, state.timeScale01 + (1 - state.timeScale01) * Math.min(1, dt * 5));
   }
 
   const prevAlertLevel = state.alert.level;
@@ -1617,13 +1819,64 @@ export function stepLevel2Simulation(
           evt.playerCollision = true;
           evt.collisionMomentumNs = impulseNs;
           evt.collisionDamageHp = dmg;
-          evt.explosionPositions.push({
+          const contactWorld: DoubleVector3 = {
             x: obs.worldPosition.x + nx * obs.radiusMeters,
             y: obs.worldPosition.y + ny * obs.radiusMeters,
             z: obs.worldPosition.z + nz * obs.radiusMeters,
-          });
+          };
+          evt.explosionPositions.push(contactWorld);
+          evt.pendingExplosions.push({ worldPos: contactWorld, kind: 'hull_breach', radiusM: 14 });
           state.lastEventLabel = `Impact ${obs.name} · -${dmg} HP (${Math.round(closingSpeed)} m/s)`;
           state.lastEventTimerSec = 2.0;
+
+          // Record structural collision through dynamic damage zones for Kill-Cam replay
+          const localImpact = worldRayToLocal(
+            contactWorld,
+            { x: -nx, y: -ny, z: -nz },
+            shipCurr,
+            params.shipOrientation
+          );
+          const colRes = resolveKineticImpact({
+            zones: state.playerDamageZones,
+            entryOriginLocal: localImpact.originLocal,
+            dirLocal: localImpact.dirLocal,
+            warhead: {
+              ...WARHEAD_SPECS.ap_penetrator,
+              baseDamage: Math.max(35, dmg * 0.9),
+              armorPenMm: 260,
+              spallRayCount: 8,
+              maxLayers: 2,
+              fireChance: dmg > 90 ? 0.55 : 0.15,
+            },
+            targetKind: 'player',
+            targetId: -1,
+            targetName: 'Player Corvette',
+            attackerName: obs.name,
+            weaponName: `Kinetic Impact (${Math.round(closingSpeed)} m/s)`,
+            targetWorldPos: shipCurr,
+            targetOrientation: params.shipOrientation,
+            targetVelWorld: { x: shipVelX, y: shipVelY, z: shipVelZ },
+            timestampSec: elapsedSec,
+            replayId: state.nextReplayId++,
+            rngSeed: state.rngSeed++,
+          });
+          evt.newPlayerHitReplay = colRes.replay;
+          evt.pendingDebrisChunks.push(...colRes.debrisChunks);
+          state.playerHitHistory = [colRes.replay, ...state.playerHitHistory.slice(0, 5)];
+          if (state.hullHp <= 0 && !state.playerDestroyed) {
+            state.playerDestroyed = true;
+            state.playerDeathReplay = { ...colRes.replay, fatal: true };
+            state.playerDeathCause = `Destroyed by collision with ${obs.name}`;
+            evt.pendingDebrisChunks.push(
+              ...createShipBreakupChunks(
+                state.playerDamageZones,
+                shipCurr,
+                params.shipOrientation,
+                { x: shipVelX, y: shipVelY, z: shipVelZ },
+                state.rngSeed++
+              )
+            );
+          }
 
           if (obs.destructible) {
             obs.hp -= dmg * 1.5;
@@ -1680,6 +1933,36 @@ export function stepLevel2Simulation(
       enemy.velocityWorld.x = -Math.sin(ang) * enemy.orbitRadiusM * w;
       enemy.velocityWorld.y = Math.cos(ang * 0.7) * (enemy.orbitRadiusM * 0.35) * (0.7 * w);
       enemy.velocityWorld.z = Math.cos(ang) * (enemy.orbitRadiusM * 0.3) * w;
+    }
+
+    if (enemy.damageZones && enemy.damageZones.length > 0) {
+      const tickRes = tickDamageZones(enemy.damageZones, dt);
+      if (tickRes.fireDamageTotal > 0) {
+        enemy.hp = Math.max(0, enemy.hp - tickRes.fireDamageTotal * 0.45);
+      }
+      for (const co of tickRes.cookOffModules) {
+        evt.cookOffCount = (evt.cookOffCount ?? 0) + 1;
+        evt.explosionPositions.push({ ...enemy.worldPosition });
+        evt.pendingExplosions.push({ worldPos: { ...enemy.worldPosition }, kind: 'cookoff', radiusM: 28 });
+        state.lastEventLabel = `COOK-OFF · ${enemy.name.split('·')[0].trim()} ${co.label}!`;
+        state.lastEventTimerSec = 2.0;
+        enemy.hp = Math.max(0, enemy.hp - 55);
+      }
+      if (enemy.hp <= 0 && !enemy.destroyed) {
+        enemy.destroyed = true;
+        enemy.koTimerSec = 0.85;
+        state.enemiesDestroyed += 1;
+        evt.enemyDestroyed = true;
+        evt.pendingDebrisChunks.push(
+          ...createShipBreakupChunks(
+            enemy.damageZones,
+            enemy.worldPosition,
+            enemy.orientation,
+            enemy.velocityWorld,
+            state.rngSeed++
+          )
+        );
+      }
     }
 
     if (state.playerDestroyed) continue;
@@ -2011,42 +2294,247 @@ export function stepLevel2Simulation(
     }
     if (hitSomething) continue;
 
-    // Impact checks against intended targets
+    // Deploy slim tungsten decoy darts when tungsten_dart torpedo enters terminal approach
+    if (
+      t.owner === 'player' &&
+      !t.isDecoy &&
+      !t.decoyDeployed &&
+      t.warheadType === 'tungsten_dart' &&
+      targetPos
+    ) {
+      const distToTgt = distBetween(t.worldPosition, targetPos);
+      if (distToTgt < 620 && distToTgt > 90) {
+        t.decoyDeployed = true;
+        const nSpawned = spawnDecoyDartsForTorpedo(state, t, WARHEAD_SPECS.tungsten_dart.spawnsDecoys);
+        if (nSpawned > 0) {
+          evt.decoyReleasedCount = (evt.decoyReleasedCount ?? 0) + nSpawned;
+          state.lastEventLabel = `Tungsten Decoy Darts Deployed (${nSpawned})`;
+          state.lastEventTimerSec = 1.4;
+        }
+      }
+    }
+
+    // Impact / Standoff detonation checks against intended targets
     if (t.owner === 'player') {
+      const wh = WARHEAD_SPECS[t.warheadType] ?? WARHEAD_SPECS.ap_penetrator;
+      const isStandoff = wh.standoffTriggerM > 0 && !t.isDecoy;
+
       for (let j = 0; j < state.enemies.length; j++) {
         const e = state.enemies[j];
         if (e.destroyed) continue;
-        const hitR = e.radiusMeters + t.radiusMeters + TORPEDO_HIT_RADIUS_PADDING_M;
-        if (segmentToPointDistSq(t.prevWorldPosition, t.worldPosition, e.worldPosition) <= hitR * hitR) {
-          t.active = false;
-          hitSomething = true;
-          e.hp = Math.max(0, e.hp - TORPEDO_DAMAGE_TO_ENEMY);
-          e.hitFlashTimerSec = 0.12;
+        const hitR = isStandoff
+          ? wh.standoffTriggerM
+          : e.radiusMeters + t.radiusMeters + TORPEDO_HIT_RADIUS_PADDING_M;
+        const distSq = segmentToPointDistSq(t.prevWorldPosition, t.worldPosition, e.worldPosition);
+        if (distSq > hitR * hitR) continue;
+
+        t.active = false;
+        hitSomething = true;
+
+        if (isStandoff) {
+          // 1 Mt Standoff Nuke or Proximity Flak detonation!
+          const detWorld = { ...t.worldPosition };
+          evt.explosionPositions.push(detWorld);
+          evt.pendingExplosions.push({
+            worldPos: detWorld,
+            kind: wh.explosionKind,
+            radiusM: wh.blastRadiusM,
+          });
+          if (wh.id === 'nuke_1mt') {
+            evt.nukeDetonated = true;
+            evt.slowMoTriggered = true;
+            state.slowMoTimerSec = Math.max(state.slowMoTimerSec, 0.9);
+            state.timeScale01 = Math.min(state.timeScale01, 0.28);
+          }
+
+          // Damage ALL enemies caught inside the spherical vacuum shock/radiation shell!
+          for (let k = 0; k < state.enemies.length; k++) {
+            const other = state.enemies[k];
+            if (other.destroyed) continue;
+            const dBlast = distBetween(detWorld, other.worldPosition);
+            if (dBlast > wh.blastRadiusM) continue;
+            const localDet = worldRayToLocal(
+              detWorld,
+              { x: 0, y: 0, z: -1 },
+              other.worldPosition,
+              other.orientation
+            ).originLocal;
+            const blastRes = resolveStandoffBlast({
+              zones: other.damageZones,
+              detonationLocal: localDet,
+              warhead: wh,
+              targetKind: 'enemy',
+              targetId: other.id,
+              targetName: other.name,
+              attackerName: 'Player Corvette',
+              weaponName: wh.label,
+              targetWorldPos: other.worldPosition,
+              targetOrientation: other.orientation,
+              targetVelWorld: other.velocityWorld,
+              timestampSec: elapsedSec,
+              replayId: state.nextReplayId++,
+              rngSeed: state.rngSeed++,
+            });
+            other.hp = Math.max(0, other.hp - blastRes.totalDamage);
+            other.hitFlashTimerSec = 0.22;
+            evt.enemyHit = true;
+            evt.pendingDebrisChunks.push(...blastRes.debrisChunks);
+            if (other.id === e.id) {
+              state.lastEnemyReplay = blastRes.replay;
+              evt.newEnemyReplay = blastRes.replay;
+            }
+            if (other.hp <= 0 || blastRes.fatal) {
+              other.hp = 0;
+              other.destroyed = true;
+              other.koTimerSec = 0.95;
+              state.enemiesDestroyed += 1;
+              evt.enemyDestroyed = true;
+              evt.pendingDebrisChunks.push(
+                ...createShipBreakupChunks(
+                  other.damageZones,
+                  other.worldPosition,
+                  other.orientation,
+                  other.velocityWorld,
+                  state.rngSeed++
+                )
+              );
+              state.lastEventLabel =
+                wh.id === 'nuke_1mt'
+                  ? `1 MT NUKE KILL · ${other.name.split('·')[0].trim()}!`
+                  : `Flak Kill · ${other.name.split('·')[0].trim()}`;
+            } else {
+              state.lastEventLabel =
+                wh.id === 'nuke_1mt'
+                  ? `1 MT Standoff Blast · Armor Stripped (${other.hp} HP)`
+                  : `Flak Airburst · ${other.name.split('·')[0].trim()} (${other.hp} HP)`;
+            }
+            state.lastEventTimerSec = 2.4;
+          }
+        } else {
+          // Direct kinetic / AP / tungsten dart penetration & spalling cone!
+          const localRay = worldRayToLocal(
+            t.prevWorldPosition,
+            t.velocityWorld,
+            e.worldPosition,
+            e.orientation
+          );
+          const dmgRes = resolveKineticImpact({
+            zones: e.damageZones,
+            entryOriginLocal: localRay.originLocal,
+            dirLocal: localRay.dirLocal,
+            warhead: t.isDecoy
+              ? { ...wh, baseDamage: 32, spallRayCount: 4, armorPenMm: 120, maxLayers: 1 }
+              : wh,
+            targetKind: 'enemy',
+            targetId: e.id,
+            targetName: e.name,
+            attackerName: 'Player Corvette',
+            weaponName: t.isDecoy ? 'Decoy Tungsten Dart' : wh.label,
+            targetWorldPos: e.worldPosition,
+            targetOrientation: e.orientation,
+            targetVelWorld: e.velocityWorld,
+            timestampSec: elapsedSec,
+            replayId: state.nextReplayId++,
+            rngSeed: state.rngSeed++,
+          });
+          e.hp = Math.max(0, e.hp - dmgRes.totalDamage);
+          e.hitFlashTimerSec = 0.14;
           evt.enemyHit = true;
-          evt.explosionPositions.push({ ...e.worldPosition });
-          if (e.hp <= 0) {
+          evt.explosionPositions.push({ ...t.worldPosition });
+          evt.pendingExplosions.push({
+            worldPos: { ...t.worldPosition },
+            kind: dmgRes.secondaryExplosionKind ?? wh.explosionKind,
+            radiusM: wh.blastRadiusM,
+          });
+          evt.pendingDebrisChunks.push(...dmgRes.debrisChunks);
+          state.lastEnemyReplay = dmgRes.replay;
+          evt.newEnemyReplay = dmgRes.replay;
+
+          if (e.hp <= 0 || dmgRes.fatal) {
+            e.hp = 0;
             e.destroyed = true;
-            e.koTimerSec = 0.65;
+            e.koTimerSec = 0.85;
             state.enemiesDestroyed += 1;
             evt.enemyDestroyed = true;
-            state.lastEventLabel = `Destroyed ${e.name.split('·')[0].trim()} (Torpedo Impact)`;
+            evt.slowMoTriggered = true;
+            state.slowMoTimerSec = Math.max(state.slowMoTimerSec, 0.45);
+            evt.pendingDebrisChunks.push(
+              ...createShipBreakupChunks(
+                e.damageZones,
+                e.worldPosition,
+                e.orientation,
+                e.velocityWorld,
+                state.rngSeed++
+              )
+            );
+            state.lastEventLabel = `Destroyed ${e.name.split('·')[0].trim()} (${dmgRes.replay.causeLabel})`;
           } else {
-            state.lastEventLabel = `Torpedo Hit · ${e.name.split('·')[0].trim()} (${e.hp} HP)`;
+            state.lastEventLabel = `${dmgRes.replay.causeLabel} (${e.hp} HP)`;
           }
-          state.lastEventTimerSec = 2.0;
-          break;
+          state.lastEventTimerSec = 2.2;
         }
+        break;
       }
     } else if (!state.playerDestroyed) {
       const hitR = SHIP_COLLISION_RADIUS_M + t.radiusMeters + 2.5;
       if (segmentToPointDistSq(t.prevWorldPosition, t.worldPosition, shipTrueNow) <= hitR * hitR) {
         t.active = false;
+        const localRay = worldRayToLocal(
+          t.prevWorldPosition,
+          t.velocityWorld,
+          shipTrueNow,
+          params.shipOrientation
+        );
+        const pRes = resolveKineticImpact({
+          zones: state.playerDamageZones,
+          entryOriginLocal: localRay.originLocal,
+          dirLocal: localRay.dirLocal,
+          warhead: WARHEAD_SPECS.ap_penetrator,
+          targetKind: 'player',
+          targetId: -1,
+          targetName: 'Player Corvette',
+          attackerName: 'Hostile Missile Corvette',
+          weaponName: 'Enemy AP Torpedo',
+          targetWorldPos: shipTrueNow,
+          targetOrientation: params.shipOrientation,
+          targetVelWorld: shipVelNow,
+          damageScale: TORPEDO_DAMAGE_TO_PLAYER / 165,
+          timestampSec: elapsedSec,
+          replayId: state.nextReplayId++,
+          rngSeed: state.rngSeed++,
+        });
         state.hullHp = Math.max(0, state.hullHp - TORPEDO_DAMAGE_TO_PLAYER);
-        state.collisionShakeTimerSec = 0.45;
+        state.collisionShakeTimerSec = 0.48;
         evt.playerHitByMissile = true;
         evt.explosionPositions.push({ ...t.worldPosition });
-        state.lastEventLabel = `TORPEDO IMPACT · -${TORPEDO_DAMAGE_TO_PLAYER} HP`;
-        state.lastEventTimerSec = 2.2;
+        evt.pendingExplosions.push({
+          worldPos: { ...t.worldPosition },
+          kind: pRes.secondaryExplosionKind ?? 'ap_penetration',
+          radiusM: 24,
+        });
+        evt.pendingDebrisChunks.push(...pRes.debrisChunks);
+        evt.newPlayerHitReplay = pRes.replay;
+        state.playerHitHistory = [pRes.replay, ...state.playerHitHistory.slice(0, 5)];
+        state.lastEventLabel = `TORPEDO IMPACT · ${pRes.replay.causeLabel} (-${TORPEDO_DAMAGE_TO_PLAYER} HP)`;
+        state.lastEventTimerSec = 2.4;
+
+        if (state.hullHp <= 0 || pRes.fatal) {
+          state.hullHp = 0;
+          state.playerDestroyed = true;
+          state.playerDeathReplay = { ...pRes.replay, fatal: true };
+          state.playerDeathCause = `Destroyed by Enemy AP Torpedo (${pRes.replay.causeLabel})`;
+          evt.slowMoTriggered = true;
+          state.slowMoTimerSec = 2.5;
+          evt.pendingDebrisChunks.push(
+            ...createShipBreakupChunks(
+              state.playerDamageZones,
+              shipTrueNow,
+              params.shipOrientation,
+              shipVelNow,
+              state.rngSeed++
+            )
+          );
+        }
         continue;
       }
 
@@ -2066,11 +2554,44 @@ export function stepLevel2Simulation(
     }
   }
 
+  // 5b. Tick player internal fires & cook-offs
+  if (!state.playerDestroyed && state.playerDamageZones.length > 0) {
+    const pTick = tickDamageZones(state.playerDamageZones, dt);
+    if (pTick.fireDamageTotal > 0) {
+      state.hullHp = Math.max(0, state.hullHp - pTick.fireDamageTotal * 0.45);
+    }
+    for (const co of pTick.cookOffModules) {
+      evt.cookOffCount = (evt.cookOffCount ?? 0) + 1;
+      evt.pendingExplosions.push({ worldPos: { ...shipTrueNow }, kind: 'cookoff', radiusM: 22 });
+      state.hullHp = Math.max(0, state.hullHp - 120);
+      state.lastEventLabel = `INTERNAL COOK-OFF · ${co.label}!`;
+      state.lastEventTimerSec = 2.2;
+      if (state.hullHp <= 0 && !state.playerDestroyed) {
+        state.playerDestroyed = true;
+        state.playerDeathCause = `Internal Cook-Off · ${co.label}`;
+        if (!state.playerDeathReplay && state.playerHitHistory[0]) {
+          state.playerDeathReplay = {
+            ...state.playerHitHistory[0],
+            fatal: true,
+            causeLabel: `COOK-OFF · ${co.label}`,
+          };
+        }
+      }
+    }
+  }
+
   // 6. Step Deployable 40mm PDCs / Gatling Domes / Twin Flak Cannons / Bridge Turrets
   const pdcEnabled = state.pdcSystemActive;
   const pdcOverrides = params.pdcHardpointOverrides;
+  const isShotgunMode = state.pdcFireMode === 'shotgun';
+  const disabledPdcIds = computeSubsystemMultipliers(state.playerDamageZones).disabledPdcIds;
   for (let i = 0; i < state.pdcs.length; i++) {
     const pdc = state.pdcs[i];
+    if (disabledPdcIds.has(pdc.id)) {
+      pdc.status = 'offline';
+      pdc.firingThisTick = false;
+      continue;
+    }
     const override = pdcOverrides?.find((o) => o.id === pdc.id);
     if (override) {
       pdc.localOffset = override.localOffset;
@@ -2342,44 +2863,94 @@ export function stepLevel2Simulation(
       pdc.barrelSpinSpeedRadS = Math.min(48, pdc.barrelSpinSpeedRadS + 140 * dt);
       pdc.status = 'firing';
       if (pdc.fireCooldownSec <= 0) {
-        const slot = findInactiveTracerSlot(state.tracers);
-        if (slot) {
-          // Subtle realistic rotary dispersion (~0.011 rad)
-          const spreadX = (Math.sin(elapsedSec * 197 + i * 7.3) * 0.011);
-          const spreadY = (Math.cos(elapsedSec * 223 + i * 4.1) * 0.011);
-          const shotDir = normalizeVec3({
-            x: pdc.aimDirWorld.x + spreadX,
-            y: pdc.aimDirWorld.y + spreadY,
-            z: pdc.aimDirWorld.z,
-          });
-          slot.active = true;
-          slot.turretId = pdc.id;
-          slot.isFlak = isFlak;
-          slot.damage = isFlak ? 48 : isGatling ? PDC_TRACER_DAMAGE * 1.15 : PDC_TRACER_DAMAGE;
-          slot.lifeRemainingSec = isFlak ? 1.65 : PDC_TRACER_LIFETIME_SEC;
-          slot.worldPosition.x = pdc.muzzleWorldPos.x;
-          slot.worldPosition.y = pdc.muzzleWorldPos.y;
-          slot.worldPosition.z = pdc.muzzleWorldPos.z;
-          slot.prevWorldPosition.x = pdc.muzzleWorldPos.x;
-          slot.prevWorldPosition.y = pdc.muzzleWorldPos.y;
-          slot.prevWorldPosition.z = pdc.muzzleWorldPos.z;
-          const speed = isFlak ? PDC_TRACER_SPEED_MPS * 0.86 : PDC_TRACER_SPEED_MPS;
-          slot.velocityWorld.x = shipVelNow.x + shotDir.x * speed;
-          slot.velocityWorld.y = shipVelNow.y + shotDir.y * speed;
-          slot.velocityWorld.z = shipVelNow.z + shotDir.z * speed;
+        if (isShotgunMode) {
+          // Close-in tungsten flak/shotgun burst ("100 pellets" scatter fan from video 1)
+          const pelletsToFire = Math.min(12, pdc.ammo);
+          let fired = 0;
+          for (let pIdx = 0; pIdx < pelletsToFire; pIdx++) {
+            const pSlot = findInactiveTracerSlot(state.tracers);
+            if (!pSlot) break;
+            const ringAng = (pIdx / Math.max(1, pelletsToFire)) * Math.PI * 2 + elapsedSec * 11;
+            const coneRad = 0.045 + ((pIdx % 3) / 3) * 0.055;
+            const spreadX = Math.cos(ringAng) * coneRad;
+            const spreadY = Math.sin(ringAng) * coneRad;
+            const shotDir = normalizeVec3({
+              x: pdc.aimDirWorld.x + spreadX,
+              y: pdc.aimDirWorld.y + spreadY,
+              z: pdc.aimDirWorld.z + (Math.sin(pIdx * 2.7) * coneRad * 0.5),
+            });
+            pSlot.active = true;
+            pSlot.turretId = pdc.id;
+            pSlot.isFlak = false;
+            pSlot.isPellet = true;
+            pSlot.damage = 16;
+            pSlot.lifeRemainingSec = 0.48;
+            pSlot.worldPosition.x = pdc.muzzleWorldPos.x;
+            pSlot.worldPosition.y = pdc.muzzleWorldPos.y;
+            pSlot.worldPosition.z = pdc.muzzleWorldPos.z;
+            pSlot.prevWorldPosition.x = pdc.muzzleWorldPos.x;
+            pSlot.prevWorldPosition.y = pdc.muzzleWorldPos.y;
+            pSlot.prevWorldPosition.z = pdc.muzzleWorldPos.z;
+            const speed = PDC_TRACER_SPEED_MPS * 0.92;
+            pSlot.velocityWorld.x = shipVelNow.x + shotDir.x * speed;
+            pSlot.velocityWorld.y = shipVelNow.y + shotDir.y * speed;
+            pSlot.velocityWorld.z = shipVelNow.z + shotDir.z * speed;
+            fired += 1;
+          }
+          if (fired > 0) {
+            pdc.ammo = Math.max(0, pdc.ammo - fired);
+            pdc.shotsFired += fired;
+            pdc.fireCooldownSec = 0.28;
+            pdc.muzzleFlashTimerSec = 0.11;
+            pdc.firingThisTick = true;
+            evt.pdcShotsCount += fired;
+            evt.shotgunFiredCount = (evt.shotgunFiredCount ?? 0) + 1;
+            if (pdc.ammo <= 0) {
+              pdc.reloadTimerSec = pdc.reloadDurationSec;
+              pdc.status = 'reloading';
+            }
+          }
+        } else {
+          const slot = findInactiveTracerSlot(state.tracers);
+          if (slot) {
+            // Subtle realistic rotary dispersion (~0.011 rad)
+            const spreadX = (Math.sin(elapsedSec * 197 + i * 7.3) * 0.011);
+            const spreadY = (Math.cos(elapsedSec * 223 + i * 4.1) * 0.011);
+            const shotDir = normalizeVec3({
+              x: pdc.aimDirWorld.x + spreadX,
+              y: pdc.aimDirWorld.y + spreadY,
+              z: pdc.aimDirWorld.z,
+            });
+            slot.active = true;
+            slot.turretId = pdc.id;
+            slot.isFlak = isFlak;
+            slot.isPellet = false;
+            slot.damage = isFlak ? 48 : isGatling ? PDC_TRACER_DAMAGE * 1.15 : PDC_TRACER_DAMAGE;
+            slot.lifeRemainingSec = isFlak ? 1.65 : PDC_TRACER_LIFETIME_SEC;
+            slot.worldPosition.x = pdc.muzzleWorldPos.x;
+            slot.worldPosition.y = pdc.muzzleWorldPos.y;
+            slot.worldPosition.z = pdc.muzzleWorldPos.z;
+            slot.prevWorldPosition.x = pdc.muzzleWorldPos.x;
+            slot.prevWorldPosition.y = pdc.muzzleWorldPos.y;
+            slot.prevWorldPosition.z = pdc.muzzleWorldPos.z;
+            const speed = isFlak ? PDC_TRACER_SPEED_MPS * 0.86 : PDC_TRACER_SPEED_MPS;
+            slot.velocityWorld.x = shipVelNow.x + shotDir.x * speed;
+            slot.velocityWorld.y = shipVelNow.y + shotDir.y * speed;
+            slot.velocityWorld.z = shipVelNow.z + shotDir.z * speed;
 
-          pdc.ammo -= 1;
-          pdc.shotsFired += 1;
-          pdc.fireCooldownSec = isFlak ? 0.22 : isGatling ? 0.036 : PDC_FIRE_INTERVAL_SEC;
-          pdc.muzzleFlashTimerSec = isFlak ? 0.1 : 0.055;
-          pdc.firingThisTick = true;
-          evt.pdcShotsCount += 1;
-          if (isFlak) evt.flakFiredCount = (evt.flakFiredCount ?? 0) + 1;
-          if (isGatling) evt.gatlingFiredCount = (evt.gatlingFiredCount ?? 0) + 1;
+            pdc.ammo -= 1;
+            pdc.shotsFired += 1;
+            pdc.fireCooldownSec = isFlak ? 0.22 : isGatling ? 0.036 : PDC_FIRE_INTERVAL_SEC;
+            pdc.muzzleFlashTimerSec = isFlak ? 0.1 : 0.055;
+            pdc.firingThisTick = true;
+            evt.pdcShotsCount += 1;
+            if (isFlak) evt.flakFiredCount = (evt.flakFiredCount ?? 0) + 1;
+            if (isGatling) evt.gatlingFiredCount = (evt.gatlingFiredCount ?? 0) + 1;
 
-          if (pdc.ammo <= 0) {
-            pdc.reloadTimerSec = pdc.reloadDurationSec;
-            pdc.status = 'reloading';
+            if (pdc.ammo <= 0) {
+              pdc.reloadTimerSec = pdc.reloadDurationSec;
+              pdc.status = 'reloading';
+            }
           }
         }
       }
@@ -2443,6 +3014,10 @@ export function stepLevel2Simulation(
                 state.missilesIntercepted += 1;
                 evt.missileIntercepted = true;
                 evt.explosionPositions.push({ ...other.worldPosition });
+                evt.pendingExplosions.push({ worldPos: { ...other.worldPosition }, kind: 'small_intercept', radiusM: 12 });
+                evt.pendingDebrisChunks.push(
+                  ...createMissileFragmentChunks(other.worldPosition, other.velocityWorld, other.forwardWorld, state.rngSeed++)
+                );
                 state.lastEventLabel = `FLAK AIRBURST · Torpedo Shredded (${state.missilesIntercepted})`;
                 state.lastEventTimerSec = 1.5;
               }
@@ -2455,7 +3030,13 @@ export function stepLevel2Simulation(
             state.missilesIntercepted += 1;
             evt.missileIntercepted = true;
             evt.explosionPositions.push({ ...torp.worldPosition });
-            state.lastEventLabel = `PDC INTERCEPT · Torpedo Destroyed (${state.missilesIntercepted})`;
+            evt.pendingExplosions.push({ worldPos: { ...torp.worldPosition }, kind: 'small_intercept', radiusM: 12 });
+            evt.pendingDebrisChunks.push(
+              ...createMissileFragmentChunks(torp.worldPosition, torp.velocityWorld, torp.forwardWorld, state.rngSeed++)
+            );
+            state.lastEventLabel = r.isPellet
+              ? `SHOTGUN PDC · Torpedo Shredded (${state.missilesIntercepted})`
+              : `PDC INTERCEPT · Torpedo Destroyed (${state.missilesIntercepted})`;
             state.lastEventTimerSec = 1.4;
           }
         }
@@ -2476,6 +3057,7 @@ export function stepLevel2Simulation(
         if (r.isFlak) {
           evt.flakAirburstCount = (evt.flakAirburstCount ?? 0) + 1;
           evt.explosionPositions.push({ ...r.worldPosition });
+          evt.pendingExplosions.push({ worldPos: { ...r.worldPosition }, kind: 'flak_airburst', radiusM: 18 });
         }
         if (obs.destructible) {
           obs.hp -= r.damage;
@@ -2484,6 +3066,7 @@ export function stepLevel2Simulation(
             state.hazardsDestroyed += 1;
             evt.hazardDestroyed = true;
             evt.explosionPositions.push({ ...obs.worldPosition });
+            evt.pendingExplosions.push({ worldPos: { ...obs.worldPosition }, kind: 'small_intercept', radiusM: 14 });
           }
         }
         break;
@@ -2491,7 +3074,7 @@ export function stepLevel2Simulation(
     }
     if (hit) continue;
 
-    // C: CQB direct fire / flak airburst against enemy ships
+    // C: CQB direct fire / flak airburst / shotgun pellet against enemy ships
     for (let eIdx = 0; eIdx < state.enemies.length; eIdx++) {
       const e = state.enemies[eIdx];
       if (e.destroyed) continue;
@@ -2501,20 +3084,60 @@ export function stepLevel2Simulation(
         if (r.isFlak) {
           evt.flakAirburstCount = (evt.flakAirburstCount ?? 0) + 1;
           evt.explosionPositions.push({ ...r.worldPosition });
+          evt.pendingExplosions.push({ worldPos: { ...r.worldPosition }, kind: 'flak_airburst', radiusM: 18 });
           e.hp = Math.max(0, e.hp - r.damage * 0.72);
         } else {
           e.hp = Math.max(0, e.hp - r.damage * 0.65);
         }
         e.hitFlashTimerSec = 0.07;
         evt.enemyHit = true;
+
+        // Route periodic pellet / flak / heavy PDC hits into Damage Replay so close-in shotgun bursts show X-ray spall!
+        if (r.isPellet || r.isFlak || !state.lastEnemyReplay || elapsedSec - state.lastEnemyReplay.timestampSec > 0.35) {
+          const localRay = worldRayToLocal(r.prevWorldPosition, r.velocityWorld, e.worldPosition, e.orientation);
+          const pdcRes = resolveKineticImpact({
+            zones: e.damageZones,
+            entryOriginLocal: localRay.originLocal,
+            dirLocal: localRay.dirLocal,
+            warhead: {
+              ...WARHEAD_SPECS.ap_penetrator,
+              baseDamage: r.isFlak ? 38 : r.isPellet ? 22 : 24,
+              armorPenMm: r.isFlak ? 90 : r.isPellet ? 105 : 110,
+              spallRayCount: r.isPellet ? 8 : 5,
+              maxLayers: 1,
+              fireChance: r.isPellet ? 0.35 : 0.16,
+            },
+            targetKind: 'enemy',
+            targetId: e.id,
+            targetName: e.name,
+            attackerName: 'Player Corvette',
+            weaponName: r.isFlak ? 'Twin Flak Cannon' : r.isPellet ? 'Shotgun PDC Burst' : '40mm AP PDC',
+            targetWorldPos: e.worldPosition,
+            targetOrientation: e.orientation,
+            targetVelWorld: e.velocityWorld,
+            timestampSec: elapsedSec,
+            replayId: state.nextReplayId++,
+            rngSeed: state.rngSeed++,
+          });
+          evt.pendingDebrisChunks.push(...pdcRes.debrisChunks);
+          state.lastEnemyReplay = pdcRes.replay;
+          evt.newEnemyReplay = pdcRes.replay;
+        }
+
         if (e.hp <= 0) {
           e.destroyed = true;
-          e.koTimerSec = 0.65;
+          e.koTimerSec = 0.85;
           state.enemiesDestroyed += 1;
           evt.enemyDestroyed = true;
           evt.explosionPositions.push({ ...e.worldPosition });
+          evt.pendingExplosions.push({ worldPos: { ...e.worldPosition }, kind: 'cookoff', radiusM: 28 });
+          evt.pendingDebrisChunks.push(
+            ...createShipBreakupChunks(e.damageZones, e.worldPosition, e.orientation, e.velocityWorld, state.rngSeed++)
+          );
           state.lastEventLabel = r.isFlak
             ? `CQB Kill · ${e.name.split('·')[0].trim()} (Twin Flak)`
+            : r.isPellet
+            ? `CQB Kill · ${e.name.split('·')[0].trim()} (Shotgun PDC)`
             : `CQB Kill · ${e.name.split('·')[0].trim()} (40mm PDC)`;
           state.lastEventTimerSec = 2.0;
         }

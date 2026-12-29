@@ -1,8 +1,10 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Eye, Layers, Pause, RotateCcw, Video, Volume2, VolumeX, Wrench } from 'lucide-react';
 import type { FlightActionsHandle, HudTelemetrySnapshot } from '../scene/FlightSceneCanvas';
 import { RadarMinimap } from './RadarMinimap';
 import { RedAlertOverlay, TacticalWeaponsDisplay } from './RedAlertAndWeaponsUI';
+import { DamageReplayPanel } from './DamageReplayPanel';
+import { WARHEAD_SPECS } from '../sim/level2System';
 
 interface FlightHUDProps {
   telemetry: HudTelemetrySnapshot;
@@ -51,6 +53,11 @@ export const FlightHUD: React.FC<FlightHUDProps> = ({
 
   const l2 = telemetry.level2;
   const hullPct = l2 ? Math.round((l2.hullHp / Math.max(1, l2.maxHullHp)) * 100) : 100;
+  const [dismissedReplayId, setDismissedReplayId] = useState<number | null>(null);
+  const activeEnemyReplay =
+    l2?.lastEnemyReplay && l2.lastEnemyReplay.id !== dismissedReplayId
+      ? l2.lastEnemyReplay
+      : null;
 
   return (
     <div
@@ -379,6 +386,8 @@ export const FlightHUD: React.FC<FlightHUDProps> = ({
             <TacticalWeaponsDisplay
               pdcs={l2.pdcs}
               pdcSystemActive={l2.pdcSystemActive}
+              pdcFireMode={l2.pdcFireMode}
+              warheadType={l2.warheadType}
               torpedoMagRemaining={l2.torpedoMagRemaining}
               torpedoMaxMag={l2.torpedoMaxMag}
               torpedoTubeReloadPct={l2.torpedoTubeReloadPct}
@@ -386,6 +395,8 @@ export const FlightHUD: React.FC<FlightHUDProps> = ({
               firingSolutionReady={l2.firingSolutionReady}
               unlinkedTorpedoes={l2.unlinkedTorpedoes}
               onTogglePdc={() => actionsRef.current?.togglePdc()}
+              onTogglePdcMode={() => actionsRef.current?.togglePdcMode()}
+              onSelectWarhead={(w) => actionsRef.current?.setWarheadType(w)}
               onReloadPdc={() => actionsRef.current?.reloadPdc()}
               onLaunchTorpedo={() => {
                 actionsRef.current?.setRocketsHeld(true);
@@ -395,6 +406,16 @@ export const FlightHUD: React.FC<FlightHUDProps> = ({
           )}
         </div>
       </div>
+
+      {/* MIDDLE-LEFT WAR THUNDER DAMAGE REPLAY CORNER BOX (enemy hits) */}
+      {activeEnemyReplay && (
+        <div className="pointer-events-none fixed left-3 sm:left-5 bottom-[202px] z-20">
+          <DamageReplayPanel
+            replay={activeEnemyReplay}
+            onDismiss={() => setDismissedReplayId(activeEnemyReplay.id)}
+          />
+        </div>
+      )}
 
       {/* CENTER VIEWPORT G-LOC BLACKOUT DEAD-MAN WARNING */}
       {telemetry.pilotUnconscious && (
@@ -536,6 +557,28 @@ export const FlightHUD: React.FC<FlightHUDProps> = ({
               }`}
             >
               PDC: {l2.pdcSystemActive ? 'ON' : 'OFF'} [1]
+            </button>
+          )}
+          {l2 && (
+            <button
+              type="button"
+              tabIndex={-1}
+              data-testid="cycle-warhead-bar-btn"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                actionsRef.current?.cycleWarhead();
+              }}
+              className={`md:hidden px-2 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer whitespace-nowrap ${
+                l2.warheadType === 'nuke_1mt'
+                  ? 'bg-yellow-400/25 text-yellow-200 border-yellow-300'
+                  : l2.warheadType === 'tungsten_dart'
+                  ? 'bg-cyan-500/25 text-cyan-200 border-cyan-300'
+                  : l2.warheadType === 'flak_prox'
+                  ? 'bg-orange-500/25 text-orange-200 border-orange-300'
+                  : 'bg-slate-900/90 text-sky-200 border-sky-500/50 hover:border-sky-300'
+              }`}
+            >
+              WH: {WARHEAD_SPECS[l2.warheadType].shortLabel} [2]
             </button>
           )}
 

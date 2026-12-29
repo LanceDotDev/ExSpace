@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Code2, Crosshair, Layers, Orbit, Play, RotateCcw, Wrench, X } from 'lucide-react';
+import { Crosshair, Orbit, Play, RotateCcw, Wrench, X } from 'lucide-react';
 import { UNITY_BLUEPRINT_SCRIPTS } from '../data/unityBlueprint';
 import type { HudTelemetrySnapshot } from '../scene/FlightSceneCanvas';
 import type { LevelId } from '../sim/level2System';
@@ -10,8 +10,6 @@ interface TitleScreenProps {
   onSelectLevel: (level: LevelId) => void;
   onStart: () => void;
   onOpenShipyard: () => void;
-  onOpenSpec: () => void;
-  onOpenBlueprint: () => void;
 }
 
 export const TitleScreen: React.FC<TitleScreenProps> = ({
@@ -20,8 +18,6 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   onSelectLevel,
   onStart,
   onOpenShipyard,
-  onOpenSpec,
-  onOpenBlueprint,
 }) => {
   return (
     <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-6 sm:p-10">
@@ -135,26 +131,6 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
           >
             <Wrench className="h-4 w-4" />
             <span>Shipyard</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenBlueprint}
-            className="inline-flex items-center gap-2 rounded-md border border-slate-600 px-3.5 py-2.5 text-sm font-medium text-slate-200 hover:border-amber-400 hover:text-amber-300 transition-colors cursor-pointer whitespace-nowrap"
-            style={{ backgroundColor: 'rgba(10, 16, 29, 0.85)' }}
-          >
-            <Layers className="h-4 w-4" />
-            <span>Blueprint Map</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenSpec}
-            className="inline-flex items-center gap-2 rounded-md border border-slate-600 px-3.5 py-2.5 text-sm font-medium text-slate-200 hover:border-sky-400 hover:text-sky-300 transition-colors cursor-pointer whitespace-nowrap"
-            style={{ backgroundColor: 'rgba(10, 16, 29, 0.85)' }}
-          >
-            <Code2 className="h-4 w-4" />
-            <span>Unity 6 C# Spec</span>
           </button>
         </div>
         <div className="mt-2.5 text-xs text-slate-400">

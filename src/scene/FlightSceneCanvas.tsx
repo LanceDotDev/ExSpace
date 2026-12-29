@@ -34,7 +34,20 @@ import {
   TURRET_MUZZLE_SPEED_MPS,
   solveBallisticLeadPoint,
 } from '../sim/combatSystem';
-import type { LevelId } from '../sim/level2System';
+import {
+  cycleWarheadType,
+  setWarheadType,
+  togglePdcFireMode,
+  type ImpactReplayRecord,
+  type LevelId,
+  type PdcFireMode,
+  type WarheadType,
+} from '../sim/level2System';
+import {
+  buildShipDamageZonesFromBlueprint,
+  type DamageModuleState,
+} from '../sim/damageSystem';
+import { getShipPart } from '../data/shipPartCatalog';
 import type { AlertHudSnapshot, PdcHudSnapshot } from '../components/RedAlertAndWeaponsUI';
 import {
   RadarBlip,
@@ -133,6 +146,12 @@ export interface HudTelemetrySnapshot {
     lastEventActive: boolean;
     alert: AlertHudSnapshot;
     pdcs: PdcHudSnapshot[];
+    warheadType: WarheadType;
+    pdcFireMode: PdcFireMode;
+    lastEnemyReplay: ImpactReplayRecord | null;
+    playerDeathReplay: ImpactReplayRecord | null;
+    playerDeathCause: string;
+    timeScale01: number;
   } | null;
 }
 
@@ -146,6 +165,9 @@ export interface FlightActionsHandle {
   cycleTarget: () => void;
   reloadPdc: () => void;
   togglePdc: () => void;
+  cycleWarhead: () => void;
+  setWarheadType: (next: WarheadType) => void;
+  togglePdcMode: () => void;
   setFlipRetroHeld: (held: boolean) => void;
   setBrakeHeld: (held: boolean) => void;
   setOverburnHeld: (held: boolean) => void;
@@ -206,6 +228,25 @@ function buildWeaponMuzzleProfile(bp: ShipBlueprint | null): ShipWeaponMuzzlePro
     }
   }
   return { cannonMuzzlesLocal, torpedoMuzzlesLocal, pdcHardpointOverrides };
+}
+
+function buildPlayerDamageZones(bp: ShipBlueprint | null): DamageModuleState[] | undefined {
+  if (!bp || bp.useLegacyCorvetteMesh || !bp.modules || bp.modules.length === 0) return undefined;
+  const inputs = [];
+  for (const mod of bp.modules) {
+    const def = getShipPart(mod.partId);
+    if (!def) continue;
+    inputs.push({
+      id: mod.instanceId,
+      label: def.name,
+      category: def.category,
+      localPosition: { ...mod.position },
+      halfExtents: { ...def.halfExtents },
+      massKg: def.dryMassKg,
+      partId: mod.partId,
+    });
+  }
+  return inputs.length > 0 ? buildShipDamageZonesFromBlueprint(inputs) : undefined;
 }
 
 // Pre-allocated scratch math objects (zero GC inside frame loop)
@@ -372,10 +413,12 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         ? compileShipBlueprintToConfig(initialBp)
         : undefined;
     const initialMuzzles = buildWeaponMuzzleProfile(initialBp);
+    const initialDamageZones = buildPlayerDamageZones(initialBp);
     let sim: FlightSimulationState = createInitialFlightState(
       initialConfig,
       levelIdRef.current,
-      initialMuzzles
+      initialMuzzles,
+      initialDamageZones
     );
     level2Visuals.setVisible(true);
     let cameraMode: CameraMode = 'chase';
@@ -397,6 +440,10 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
     let pendingReloadPdc = false;
     let pendingTorpedoLaunch = false;
     let pendingTogglePdc = false;
+    let pendingCycleWarhead = false;
+    let pendingTogglePdcMode = false;
+    let deathOrbitTriggered = false;
+    let deathOrbitAngle = 0.6;
     let lastAlertBeepTime = 0;
     let lastPlayerLockPingTime = 0;
     let lastRcsPulseTime = 0;
@@ -541,6 +588,12 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
           deployProgress01: p.deployProgress01,
           gSlewPct: Math.round(p.gSlewFactor01 * 100),
         })),
+        warheadType: l2.warheadType,
+        pdcFireMode: l2.pdcFireMode,
+        lastEnemyReplay: l2.lastEnemyReplay,
+        playerDeathReplay: l2.playerDeathReplay,
+        playerDeathCause: l2.playerDeathCause,
+        timeScale01: l2.timeScale01,
       };
 
       return {
@@ -667,11 +720,18 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         targetBp && !targetBp.useLegacyCorvetteMesh
           ? compileShipBlueprintToConfig(targetBp)
           : undefined;
-      sim = createInitialFlightState(nextConfig, targetLevel, buildWeaponMuzzleProfile(targetBp));
+      sim = createInitialFlightState(
+        nextConfig,
+        targetLevel,
+        buildWeaponMuzzleProfile(targetBp),
+        buildPlayerDamageZones(targetBp)
+      );
       level2Visuals.setVisible(true);
       sim.xrayMode = prevXray;
       corvette.setXrayMode(prevXray);
       completedEmitted = false;
+      deathOrbitTriggered = false;
+      deathOrbitAngle = 0.6;
       lastClearedCount = 0;
       uiBrakeHeld = false;
       uiOverburnHeld = false;
@@ -686,6 +746,8 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       pendingReloadPdc = false;
       pendingTorpedoLaunch = false;
       pendingTogglePdc = false;
+      pendingCycleWarhead = false;
+      pendingTogglePdcMode = false;
       _prevShipPos.set(0, 0, 0);
       _prevShipQuat.identity();
       lastAlertBeepTime = 0;
@@ -761,6 +823,21 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       togglePdc: () => {
         pendingTogglePdc = true;
       },
+      cycleWarhead: () => {
+        cycleWarheadType(sim.level2);
+        audio.playChime('toggle');
+        callbacksRef.current.onTelemetry(buildSnapshot());
+      },
+      setWarheadType: (next: WarheadType) => {
+        setWarheadType(sim.level2, next);
+        audio.playChime('toggle');
+        callbacksRef.current.onTelemetry(buildSnapshot());
+      },
+      togglePdcMode: () => {
+        togglePdcFireMode(sim.level2);
+        audio.playChime('toggle');
+        callbacksRef.current.onTelemetry(buildSnapshot());
+      },
       setFlipRetroHeld: (held: boolean) => {
         uiFlipRetroHeld = held;
       },
@@ -809,7 +886,13 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         else if (e.code === 'KeyL') pendingReloadPdc = true;
         else if (e.code === 'KeyT') pendingTorpedoLaunch = true;
         else if (e.code === 'Digit1') pendingTogglePdc = true;
-        else if (e.code === 'KeyN') {
+        else if (e.code === 'Digit2') {
+          pendingCycleWarhead = true;
+          audio.playChime('toggle');
+        } else if (e.code === 'Digit3') {
+          pendingTogglePdcMode = true;
+          audio.playChime('toggle');
+        } else if (e.code === 'KeyN') {
           flipRetroLatched = !flipRetroLatched;
           audio.playChime('toggle');
         }
@@ -1073,6 +1156,10 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       pendingTorpedoLaunch = false;
       const togglePdcNow = pendingTogglePdc;
       pendingTogglePdc = false;
+      const cycleWarheadNow = pendingCycleWarhead;
+      pendingCycleWarhead = false;
+      const togglePdcModeNow = pendingTogglePdcMode;
+      pendingTogglePdcMode = false;
 
       return {
         throttleForward,
@@ -1093,6 +1180,8 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         cycleTarget: cycleTargetNow,
         reloadPdc: reloadPdcNow,
         togglePdc: togglePdcNow,
+        cycleWarhead: cycleWarheadNow,
+        togglePdcMode: togglePdcModeNow,
         desiredForwardWorld,
         manualAimWorldPoint,
       };
@@ -1125,7 +1214,11 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
           wasPausedOrTitle = false;
         }
         const input = readFlightInput(freeLookHeld);
-        accumulator += dt;
+        const simTimeScale = sim.level2.playerDestroyed
+          ? 0.24
+          : Math.max(0.22, Math.min(1, sim.level2.timeScale01 ?? 1));
+        const effectiveDt = dt * simTimeScale;
+        accumulator += effectiveDt;
         while (accumulator >= FIXED_DT) {
           const stepOriginX = sim.floatingOrigin.originOffset.x;
           const stepOriginY = sim.floatingOrigin.originOffset.y;
@@ -1163,6 +1256,8 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
           input.launchTorpedo = false;
           input.fireRockets = false;
           input.togglePdc = false;
+          input.cycleWarhead = false;
+          input.togglePdcMode = false;
           if (sim.justBlackedOut) {
             audio.playGlocAlert(true);
             callbacksRef.current.onTelemetry(buildSnapshot());
@@ -1172,13 +1267,42 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
           }
 
           const ev = sim.level2.lastEvent;
+          // Flush per-substep explosions & debris immediately so multi-substep frames never drop VFX
+          if (ev.pendingExplosions && ev.pendingExplosions.length > 0) {
+            let playedLoudest = false;
+            for (const exp of ev.pendingExplosions) {
+              level2Visuals.spawnTypedExplosion(exp.worldPos, exp.kind, exp.radiusM);
+              if (!playedLoudest) {
+                audio.playSpaceExplosion(exp.kind);
+                playedLoudest = true;
+              }
+              if (exp.kind === 'nuke_1mt') {
+                trauma = Math.max(trauma, 0.92);
+              } else if (exp.kind === 'cookoff' || exp.kind === 'hull_breach') {
+                trauma = Math.max(trauma, 0.65);
+              }
+            }
+            ev.pendingExplosions.length = 0;
+            ev.explosionPositions.length = 0;
+          }
+          if (ev.pendingDebrisChunks && ev.pendingDebrisChunks.length > 0) {
+            for (const ch of ev.pendingDebrisChunks) {
+              level2Visuals.spawnDebrisChunk(ch);
+            }
+            ev.pendingDebrisChunks.length = 0;
+          }
+
           const gatShots = ev.gatlingFiredCount ?? 0;
           const flakShots = ev.flakFiredCount ?? 0;
+          const shotgunShots = ev.shotgunFiredCount ?? 0;
           const stdPdcShots = ev.pdcShotsCount - gatShots - flakShots;
+          if (shotgunShots > 0) audio.playShotgunPdcBlast();
           if (gatShots > 0) audio.playGatlingDomeBurst(gatShots);
           if (flakShots > 0) audio.playFlakCannonShot();
           if ((ev.flakAirburstCount ?? 0) > 0) audio.playFlakAirburst(0.78);
-          if (stdPdcShots > 0) audio.playPdcRotaryBurst(stdPdcShots);
+          if (stdPdcShots > 0 && shotgunShots === 0) audio.playPdcRotaryBurst(stdPdcShots);
+          if ((ev.decoyReleasedCount ?? 0) > 0) audio.playDecoyRelease();
+          if (ev.slowMoTriggered) audio.playTimeDilationCue(true);
           if (ev.torpedoLaunched) audio.playTorpedoLaunch();
           if (ev.playerLockAcquired) audio.playPlayerLockReady();
           if (ev.playerDatalinkAssigned) audio.playDatalinkConfirm();
@@ -1203,6 +1327,9 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
           }
           if (ev.enemyDestroyed || ev.hazardDestroyed || ev.missileIntercepted) {
             audio.playTargetHit(ev.enemyDestroyed);
+          }
+          if (ev.newEnemyReplay || ev.newPlayerHitReplay) {
+            callbacksRef.current.onTelemetry(buildSnapshot());
           }
           if (sim.lastCombatEvent.firedCannon) {
             audio.playTurretShot();
@@ -1275,8 +1402,15 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
           }
         }
 
-        const shouldEndLevel = sim.courseComplete || sim.level2.playerDestroyed;
-        if (shouldEndLevel && !completedEmitted) {
+        if (sim.level2.playerDestroyed && !deathOrbitTriggered) {
+          deathOrbitTriggered = true;
+          sim.xrayMode = true;
+          corvette.setXrayMode(true);
+          audio.playTimeDilationCue(true);
+          callbacksRef.current.onTelemetry(buildSnapshot());
+        }
+
+        if (sim.courseComplete && !sim.level2.playerDestroyed && !completedEmitted) {
           completedEmitted = true;
           callbacksRef.current.onCourseComplete(buildSnapshot());
         }
@@ -1361,6 +1495,19 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
         );
         camera.position.lerp(_camTargetPos, 1 - Math.exp(-3.5 * dt));
         _camCurrentLook.set(_shipWorldPos.x - 3.2, _shipWorldPos.y, _shipWorldPos.z);
+        camera.lookAt(_camCurrentLook);
+      } else if (sim.level2.playerDestroyed) {
+        // Slow-motion War Thunder X-Ray wreck orbit camera during Death Kill-Cam
+        deathOrbitAngle += dt * 0.34;
+        const orbitR = Math.max(24, sim.config.hull.dimensionsMeters.z * 1.15);
+        _camTargetPos.set(
+          _shipWorldPos.x + Math.sin(deathOrbitAngle) * orbitR,
+          _shipWorldPos.y + 7.5 + Math.sin(deathOrbitAngle * 1.4) * 2.2,
+          _shipWorldPos.z + Math.cos(deathOrbitAngle) * orbitR
+        );
+        camera.position.lerp(_camTargetPos, 1 - Math.exp(-2.8 * dt));
+        camera.up.lerp(_shipUpWorld.set(0, 1, 0), 1 - Math.exp(-3 * dt)).normalize();
+        _camCurrentLook.lerp(_shipWorldPos, 1 - Math.exp(-5 * dt));
         camera.lookAt(_camCurrentLook);
       } else if (cameraMode === 'cockpit') {
         // Nose Pilot Seat First-Person Camera (supports C free-look tracking)
@@ -1470,11 +1617,15 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       // Always render unified torpedoes, 40mm AP tracers & sparks via level2Visuals;
       // show hostile corvette meshes only in Level 2 (Level 1 renders its target drones via combatVisuals)
       level2Visuals.setVisible(true);
+      const vfxDt =
+        mode === 'playing'
+          ? dt * (sim.level2.playerDestroyed ? 0.24 : Math.max(0.22, Math.min(1, sim.level2.timeScale01 ?? 1)))
+          : dt;
       level2Visuals.update(
         sim.level2,
         sim.floatingOrigin.originOffset,
         elapsedTotal,
-        dt,
+        vfxDt,
         sim.levelId === 2
       );
       if (sim.levelId === 2) {
@@ -1500,7 +1651,7 @@ export const FlightSceneCanvas: React.FC<FlightSceneCanvasProps> = ({
       renderer.render(scene, camera);
 
       // Update DOM-projected HUD markers directly (zero React re-render overhead)
-      if (mode === 'playing') {
+      if (mode === 'playing' && !sim.level2.playerDestroyed) {
         const activeGate = sim.levelId === 1 ? getActiveGate(sim) : null;
         if (gateMarkerRef.current && activeGate) {
           const gx = activeGate.worldPosition.x - sim.floatingOrigin.originOffset.x;
